@@ -445,6 +445,11 @@ impl Manager {
             status.enabled = true;
             status.state = "connecting".into();
             status.connection_attempts = status.connection_attempts.saturating_add(1);
+            tracing::info!(
+                component = "mqtt",
+                attempt = status.connection_attempts,
+                "MQTT connection started"
+            );
         });
     }
 
@@ -454,6 +459,12 @@ impl Manager {
             status.state = "running".into();
             status.error = None;
             status.last_connected_at_unix = Some(time::OffsetDateTime::now_utc().unix_timestamp());
+            tracing::info!(
+                component = "mqtt",
+                attempt = status.connection_attempts,
+                reconnect_count = status.reconnect_count,
+                "MQTT connection established"
+            );
         });
     }
 

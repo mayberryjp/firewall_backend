@@ -473,6 +473,10 @@ impl Manager {
             false,
         )?;
         *job = next;
+        tracing::info!(
+            component = "updates", job_id = %job.id, status,
+            "Software upgrade state persisted"
+        );
         Ok(())
     }
 
@@ -660,15 +664,20 @@ async fn discover_release(config: &Config) -> Result<netcontrol_core::SoftwareMe
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .build()
+        .map_err(|error| {
+            crate::logs::http_error("release check HTTPS client initialization", error)
+        })?;
     let mut response = client
         .get(format!(
             "https://api.github.com/repos/{}/releases/latest",
             config.repository
         ))
         .send()
-        .await?
-        .error_for_status()?;
+        .await
+        .map_err(|error| crate::logs::http_error("release check request failed", error))?
+        .error_for_status()
+        .map_err(|error| crate::logs::http_error("release check rejected", error))?;
     ensure!(
         response
             .content_length()
@@ -676,7 +685,11 @@ async fn discover_release(config: &Config) -> Result<netcontrol_core::SoftwareMe
         "release response exceeds size limit"
     );
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| crate::logs::http_error("release check response read failed", error))?
+    {
         ensure!(
             bytes.len() + chunk.len() <= 1024 * 1024,
             "release response exceeds size limit"
@@ -792,10 +805,15 @@ where
                 }
             }
         };
-        engine
+        let mut engine = engine
             .lock()
-            .map_err(|_| anyhow::anyhow!("engine lock poisoned"))?
-            .update_software_metadata(metadata)?;
+            .map_err(|_| anyhow::anyhow!("engine lock poisoned"))?;
+        let recovered =
+            engine.saved_configuration().software.error.is_some() && metadata.error.is_none();
+        engine.update_software_metadata(metadata)?;
+        if recovered {
+            tracing::info!(component = "updates", "Software release check recovered");
+        }
     }
 }
 #[derive(Deserialize)]
@@ -835,14 +853,19 @@ impl Manager {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
             .redirect(reqwest::redirect::Policy::limited(5))
-            .build()?;
+            .build()
+            .map_err(|error| {
+                crate::logs::http_error("updater HTTPS client initialization", error)
+            })?;
         let base = format!("https://api.github.com/repos/{}", self.config.repository);
         let fetch = |url: &str, limit: usize, accept: &str| -> Result<Vec<u8>> {
             let response = client
                 .get(url)
                 .header(reqwest::header::ACCEPT, accept)
-                .send()?
-                .error_for_status()?;
+                .send()
+                .map_err(|error| crate::logs::http_error("release download request failed", error))?
+                .error_for_status()
+                .map_err(|error| crate::logs::http_error("release download rejected", error))?;
             ensure!(
                 response
                     .content_length()

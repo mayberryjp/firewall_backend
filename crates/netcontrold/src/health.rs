@@ -226,7 +226,22 @@ impl Monitor {
             for (id, alert) in &mut alerts {
                 if let Some(first_seen) = previous.get(id) {
                     alert["first_seen_at"] = first_seen.clone();
+                } else if alert["severity"] == "error" {
+                    tracing::error!(
+                        alert_id = %id, component = alert["component"].as_str(),
+                        resource = alert["resource"].as_str(), code = alert["code"].as_str(),
+                        "Service health alert raised; inspect component status"
+                    );
+                } else {
+                    tracing::warn!(
+                        alert_id = %id, component = alert["component"].as_str(),
+                        resource = alert["resource"].as_str(), code = alert["code"].as_str(),
+                        "Service health alert raised; inspect component status"
+                    );
                 }
+            }
+            for id in previous.keys().filter(|id| !alerts.contains_key(*id)) {
+                tracing::info!(alert_id = %id, "Service health alert cleared");
             }
             snapshot.value = json!({"active_alerts":alerts.into_values().collect::<Vec<_>>(),
                 "process_health":{"status":status,"healthy":healthy,"collected_at":timestamp,"runtime_available":runtime.is_some(),"components":components,

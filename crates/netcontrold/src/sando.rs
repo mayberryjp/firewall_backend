@@ -165,7 +165,7 @@ async fn fetch(client: &reqwest::Client, source: &str) -> Result<(Vec<Host>, usi
         .get(format!("{}/api/localhosts", source.trim_end_matches('/')))
         .send()
         .await
-        .context("Sando request failed")?;
+        .map_err(|error| crate::logs::http_error("Sando request failed", error))?;
     ensure!(
         response.status().is_success(),
         "Sando returned HTTP {}",
@@ -182,7 +182,11 @@ async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
         "Sando response exceeds {RESPONSE_LIMIT} bytes"
     );
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| crate::logs::http_error("Sando response read failed", error))?
+    {
         ensure!(
             bytes.len() + chunk.len() <= RESPONSE_LIMIT,
             "Sando response exceeds {RESPONSE_LIMIT} bytes"
@@ -199,13 +203,14 @@ enum PolicyFetch {
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .user_agent("netcontrol-sando-sync")
-        .build()?)
+        .build()
+        .map_err(|error| crate::logs::http_error("Sando HTTP client initialization", error))
 }
 
 async fn fetch_policies(
@@ -220,7 +225,7 @@ async fn fetch_policies(
     let response = request
         .send()
         .await
-        .context("Sando policy request failed")?;
+        .map_err(|error| crate::logs::http_error("Sando policy request failed", error))?;
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
         ensure!(
             etag.is_some(),
@@ -621,7 +626,12 @@ impl Manager {
             write_private(&self.path, &bytes)
         })();
         match saved {
-            Ok(()) => state.snapshot = next,
+            Ok(()) => {
+                if state.snapshot.error.is_some() && next.error.is_none() {
+                    tracing::info!(component = "sando", "Sando host sync recovered");
+                }
+                state.snapshot = next;
+            }
             Err(error) => {
                 tracing::error!(%error, "could not persist Sando sync");
                 state.snapshot.last_attempt_at = Some(now);
@@ -726,6 +736,9 @@ impl Manager {
         match applied {
             Ok(()) => {
                 policies.last_success_at = Some(now);
+                if policies.error.is_some() {
+                    tracing::info!(component = "sando", "Sando policy sync recovered");
+                }
                 policies.error = None;
             }
             Err(error) => {

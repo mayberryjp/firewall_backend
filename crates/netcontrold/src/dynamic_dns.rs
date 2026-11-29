@@ -219,7 +219,19 @@ impl Manager {
             .lock()
             .map_err(|_| anyhow::anyhow!("Dynamic DNS status unavailable"))?;
         if let Some(status) = statuses.get_mut(name) {
+            let previous = status.state.clone();
             update(status);
+            if status.state != previous
+                && matches!(
+                    status.state.as_str(),
+                    "disabled" | "simulated" | "unavailable"
+                )
+            {
+                tracing::info!(
+                    component = "dynamic_dns", entry = %status.name,
+                    state = %status.state, "Dynamic DNS entry state changed"
+                );
+            }
         }
         Ok(())
     }
@@ -261,6 +273,9 @@ impl Manager {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Dynamic DNS status unavailable"))?;
                 for status in statuses.values_mut() {
+                    if status.state != "paused" {
+                        tracing::info!(component = "dynamic_dns", entry = %status.name, "Dynamic DNS checks paused by configuration maintenance");
+                    }
                     status.state = "paused".into();
                 }
                 continue;
@@ -306,11 +321,20 @@ impl Manager {
                     s.state = "checking".into();
                     s.error = None;
                 })?;
+                let started = Instant::now();
+                tracing::info!(
+                    component = "dynamic_dns", entry = %entry.name,
+                    source_interface = %entry.source_interface,
+                    "Dynamic DNS check started"
+                );
                 let update = self.update(entry);
                 tokio::pin!(update);
                 let result = loop {
                     tokio::select! {
-                        _ = stop.changed() => return Ok(()),
+                        _ = stop.changed() => {
+                            tracing::info!(component = "dynamic_dns", entry = %entry.name, "Dynamic DNS check cancelled by shutdown");
+                            return Ok(());
+                        },
                         result = &mut update => break Some(result),
                         changed = changes.changed() => {
                             changed.context("configuration notifications closed")?;
@@ -319,6 +343,7 @@ impl Manager {
                     }
                 };
                 let Some(result) = result else {
+                    tracing::info!(component = "dynamic_dns", entry = %entry.name, "Dynamic DNS check cancelled by configuration change");
                     wake = Some(Instant::now());
                     continue 'worker;
                 };
@@ -326,23 +351,7 @@ impl Manager {
                     entry.name.clone(),
                     Instant::now() + Duration::from_secs(entry.interval_seconds),
                 );
-                self.set_status(&entry.name, |s| {
-                    s.last_checked_at_unix = Some(now());
-                    match result {
-                        Ok((address, changed)) => {
-                            s.state = "current".into();
-                            s.address = Some(address);
-                            s.error = None;
-                            if changed {
-                                s.last_updated_at_unix = Some(now());
-                            }
-                        }
-                        Err(error) => {
-                            s.state = "error".into();
-                            s.error = Some(error.to_string());
-                        }
-                    }
-                })?;
+                self.complete_check(entry, result, started.elapsed())?;
             }
             if self.mode == Mode::Native {
                 wake = config
@@ -353,6 +362,44 @@ impl Manager {
             }
         }
         Ok(())
+    }
+
+    fn complete_check(
+        &self,
+        entry: &DynamicDNSConfig,
+        result: Result<(Ipv4Addr, bool)>,
+        elapsed: Duration,
+    ) -> Result<()> {
+        self.set_status(&entry.name, |status| {
+            status.last_checked_at_unix = Some(now());
+            match result {
+                Ok((address, changed)) => {
+                    tracing::info!(
+                        component = "dynamic_dns", entry = %entry.name,
+                        source_interface = %entry.source_interface,
+                        updated = changed, elapsed_ms = %elapsed.as_millis(),
+                        "Dynamic DNS check succeeded"
+                    );
+                    status.state = "current".into();
+                    status.address = Some(address);
+                    status.error = None;
+                    if changed {
+                        status.last_updated_at_unix = Some(now());
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        component = "dynamic_dns", entry = %entry.name,
+                        source_interface = %entry.source_interface, %error,
+                        retry_in_seconds = entry.interval_seconds,
+                        elapsed_ms = %elapsed.as_millis(),
+                        "Dynamic DNS check failed; retrying"
+                    );
+                    status.state = "error".into();
+                    status.error = Some(error.to_string());
+                }
+            }
+        })
     }
 
     async fn update(&self, config: &DynamicDNSConfig) -> Result<(Ipv4Addr, bool)> {
@@ -398,17 +445,16 @@ async fn detect_address(
     let address = match mode {
         DynamicDNSAddressSource::Interface => source,
         DynamicDNSAddressSource::PublicIp => {
-            let response = client.get(detector).send().await.map_err(|_| {
-                anyhow::anyhow!(
-                    "public IPv4 detection failed; check selected interface, routing and TLS"
-                )
-            })?;
+            let response =
+                client.get(detector).send().await.map_err(|error| {
+                    crate::logs::http_error("public IPv4 detection failed", error)
+                })?;
             ensure!(
                 response.status().is_success(),
                 "public IPv4 detection returned HTTP {}",
                 response.status().as_u16()
             );
-            let bytes = bounded_body(response, 64).await?;
+            let bytes = bounded_body(response, 64, "public IPv4 detection").await?;
             std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
@@ -506,28 +552,103 @@ fn bound_client(config: &DynamicDNSConfig, source: Ipv4Addr) -> Result<Client> {
     let _ = config;
     builder
         .build()
-        .map_err(|_| anyhow::anyhow!("cannot initialize Dynamic DNS HTTPS client"))
+        .map_err(|error| crate::logs::http_error("Dynamic DNS HTTPS client initialization", error))
 }
 
-async fn bounded_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+async fn bounded_body(
+    mut response: Response,
+    limit: usize,
+    stage: &'static str,
+) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| anyhow::anyhow!("Dynamic DNS response read failed"))?
+        .map_err(|error| crate::logs::http_error(stage, error))?
     {
         ensure!(
             body.len() + chunk.len() <= limit,
-            "Dynamic DNS response exceeds size limit"
+            "{stage} response exceeds size limit"
         );
         body.extend_from_slice(&chunk);
     }
     Ok(body)
 }
 
-async fn json_body(response: Response) -> Result<Value> {
-    let bytes = Zeroizing::new(bounded_body(response, 65536).await?);
-    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Azure returned invalid JSON"))
+async fn json_body(response: Response, stage: &'static str) -> Result<Value> {
+    let bytes = Zeroizing::new(bounded_body(response, 65536, stage).await?);
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("{stage} returned invalid JSON"))
+}
+
+fn diagnostic_id(value: &str) -> Option<&str> {
+    (value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        }))
+    .then_some(value)
+}
+
+async fn azure_http_error(response: Response, stage: &'static str, hint: &str) -> anyhow::Error {
+    let mut message = format!("{stage} HTTP {}; {hint}", response.status().as_u16());
+    if let Some(id) = response
+        .headers()
+        .get("x-ms-request-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(diagnostic_id)
+    {
+        message.push_str(&format!("; Azure request ID {id}"));
+    }
+    let body = match json_body(response, stage).await {
+        Ok(body) => body,
+        Err(error) => return anyhow::anyhow!("{message}; diagnostic body unavailable: {error}"),
+    };
+    // Only known codes and UUID correlation identifiers may leave the provider response.
+    for (field, label) in [
+        ("correlation_id", "correlation ID"),
+        ("trace_id", "trace ID"),
+    ] {
+        if let Some(id) = body[field].as_str().and_then(diagnostic_id) {
+            message.push_str(&format!("; Azure {label} {id}"));
+        }
+    }
+    if let Some(code) = body["error"]["code"].as_str().filter(|code| {
+        matches!(
+            *code,
+            "AuthorizationFailed"
+                | "AuthenticationFailed"
+                | "InvalidAuthenticationToken"
+                | "ExpiredAuthenticationToken"
+                | "ResourceNotFound"
+                | "ParentResourceNotFound"
+                | "ResourceGroupNotFound"
+                | "SubscriptionNotFound"
+                | "MissingSubscriptionRegistration"
+                | "PreconditionFailed"
+                | "TooManyRequests"
+                | "InvalidRequest"
+        )
+    }) {
+        message.push_str(&format!("; Azure code {code}"));
+    }
+    for code in body["error_codes"].as_array().into_iter().flatten().take(4) {
+        let reason = match code.as_u64() {
+            Some(7000215) => "AADSTS7000215: invalid client secret value",
+            Some(7000222) => "AADSTS7000222: client secret expired",
+            Some(700016) => "AADSTS700016: application not found in tenant",
+            Some(90002) => "AADSTS90002: tenant not found",
+            Some(7000218) => "AADSTS7000218: client credential missing",
+            Some(7000112) => "AADSTS7000112: application disabled",
+            Some(70011) => "AADSTS70011: invalid scope",
+            Some(500011) => "AADSTS500011: resource principal not found",
+            _ => continue,
+        };
+        message.push_str(&format!("; {reason}"));
+    }
+    anyhow::anyhow!("{message}")
 }
 
 async fn azure_update(
@@ -548,17 +669,18 @@ async fn azure_update(
         ])
         .send()
         .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "Azure authentication connection failed; check interface, routing and TLS"
-            )
+        .map_err(|error| {
+            crate::logs::http_error("Azure authentication connection failed", error)
         })?;
-    ensure!(
-        response.status().is_success(),
-        "Azure authentication HTTP {}; check tenant, client ID and secret expiry",
-        response.status().as_u16()
-    );
-    let mut token = json_body(response).await?;
+    if !response.status().is_success() {
+        return Err(azure_http_error(
+            response,
+            "Azure authentication",
+            "check tenant, client ID and secret expiry",
+        )
+        .await);
+    }
+    let mut token = json_body(response, "Azure authentication").await?;
     let Value::String(token) = token["access_token"].take() else {
         anyhow::bail!("Azure authentication omitted access_token");
     };
@@ -572,16 +694,19 @@ async fn azure_update(
         .bearer_auth(&*token)
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!("Azure record lookup connection failed"))?;
+        .map_err(|error| crate::logs::http_error("Azure record lookup connection failed", error))?;
     let (mut properties, etag) = if response.status() == StatusCode::NOT_FOUND {
         (json!({}), None)
     } else {
-        ensure!(
-            response.status().is_success(),
-            "Azure record lookup HTTP {}; check DNS Zone Contributor permission and zone ID",
-            response.status().as_u16()
-        );
-        let value = json_body(response).await?;
+        if !response.status().is_success() {
+            return Err(azure_http_error(
+                response,
+                "Azure record lookup",
+                "check DNS Zone Contributor permission and zone ID",
+            )
+            .await);
+        }
+        let value = json_body(response, "Azure record lookup").await?;
         let etag = value["etag"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -625,18 +750,22 @@ async fn azure_update(
     } else {
         request.header(reqwest::header::IF_NONE_MATCH, "*")
     };
-    let response = request.send().await.map_err(|_| {
-        anyhow::anyhow!(
-            "Azure record update connection failed; outcome unknown, next check will reconcile"
+    let response = request.send().await.map_err(|error| {
+        crate::logs::http_error(
+            "Azure record update connection failed; outcome unknown, next check will reconcile",
+            error,
         )
     })?;
-    ensure!(
-        matches!(response.status(), StatusCode::OK | StatusCode::CREATED),
-        "Azure record update HTTP {}; check permissions, throttling or concurrent record changes",
-        response.status().as_u16()
-    );
+    if !matches!(response.status(), StatusCode::OK | StatusCode::CREATED) {
+        return Err(azure_http_error(
+            response,
+            "Azure record update",
+            "check permissions, throttling or concurrent record changes",
+        )
+        .await);
+    }
     // A successful ARM response must describe the requested record, not merely acknowledge HTTP.
-    let result = json_body(response).await?;
+    let result = json_body(response, "Azure record update").await?;
     ensure!(
         result["properties"]["TTL"].as_u64() == Some(u64::from(config.ttl_seconds))
             && result["properties"]["ARecords"].as_array().is_some_and(
@@ -669,6 +798,124 @@ mod tests {
             "zone_resource_id":"/subscriptions/33333333-3333-4333-8333-333333333333/resourceGroups/dns-rg/providers/Microsoft.Network/dnszones/example.com",
             "record_name":"home","ttl_seconds":300,"interval_seconds":60
         })).unwrap()
+    }
+
+    #[test]
+    fn dynamic_dns_results_are_logged_and_preserve_last_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Mutex::new(
+            Engine::open(
+                &directory.path().join("state.json"),
+                Box::new(netcontrol_core::Simulator::new()),
+            )
+            .unwrap(),
+        ));
+        let manager =
+            Manager::open(&directory.path().join("secrets"), engine, Mode::Simulated).unwrap();
+        let config = entry();
+        manager
+            .status
+            .lock()
+            .unwrap()
+            .insert(config.name.clone(), EntryStatus::new(&config));
+        let path = directory.path().join("diagnostics.jsonl");
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(Arc::new(File::create(&path).unwrap()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            manager
+                .complete_check(
+                    &config,
+                    Ok(("8.8.4.4".parse().unwrap(), true)),
+                    Duration::from_millis(12),
+                )
+                .unwrap();
+            let success = manager.status().unwrap()["entries"][0].clone();
+            manager
+                .complete_check(
+                    &config,
+                    Err(anyhow::anyhow!(
+                        "Azure authentication HTTP 401; AADSTS7000222: client secret expired"
+                    )),
+                    Duration::from_millis(7),
+                )
+                .unwrap();
+            let failed = manager.status().unwrap()["entries"][0].clone();
+            assert_eq!(failed["state"], "error");
+            assert_eq!(failed["address"], success["address"]);
+            assert_eq!(
+                failed["last_updated_at_unix"],
+                success["last_updated_at_unix"]
+            );
+            manager
+                .complete_check(
+                    &config,
+                    Ok(("8.8.4.4".parse().unwrap(), false)),
+                    Duration::from_millis(4),
+                )
+                .unwrap();
+            let recovered = manager.status().unwrap()["entries"][0].clone();
+            assert_eq!(recovered["state"], "current");
+            assert!(recovered["error"].is_null());
+            assert_eq!(
+                recovered["last_updated_at_unix"],
+                success["last_updated_at_unix"]
+            );
+        });
+        let logged = fs::read_to_string(path).unwrap();
+        let events: Vec<Value> = logged
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["fields"]["updated"], true);
+        assert_eq!(events[1]["level"], "WARN");
+        assert_eq!(events[1]["fields"]["entry"], "azure-wan");
+        assert_eq!(events[1]["fields"]["source_interface"], "wan0");
+        assert_eq!(events[1]["fields"]["retry_in_seconds"], 60);
+        assert!(
+            events[1]["fields"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("AADSTS7000222")
+        );
+        assert_eq!(events[2]["fields"]["updated"], false);
+        assert!(!logged.contains(&config.secret_ref));
+        assert!(!logged.contains(&config.client_id));
+    }
+
+    #[tokio::test]
+    async fn dynamic_dns_provider_diagnostics_are_bounded_and_allowlisted() {
+        let request_id = "11111111-1111-4111-8111-111111111111";
+        for (body, id, expected) in [
+            (json!({"error_codes":[7000215],"error_description":"synthetic-secret","correlation_id":request_id,"trace_id":"synthetic-secret"}).to_string(), request_id, "AADSTS7000215"),
+            (json!({"error":{"code":"AuthorizationFailed","message":"synthetic-secret"}}).to_string(), request_id, "AuthorizationFailed"),
+            (json!({"error":{"code":"synthetic-secret"},"error_codes":[12345]}).to_string(), "synthetic-secret", "HTTP 401"),
+            ("synthetic-secret".to_owned(), request_id, "diagnostic body unavailable"),
+            ("x".repeat(65537), request_id, "size limit"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().route("/", any(move || async move {
+                (axum::http::StatusCode::UNAUTHORIZED, [("x-ms-request-id", id)], body)
+            }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let response = Client::builder().no_proxy().build().unwrap().get(&url).send().await.unwrap();
+            let error = azure_http_error(response, "Azure authentication", "check credentials").await.to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("HTTP 401"), "{error}");
+            assert!(!error.contains("synthetic-secret"), "{error}");
+            assert!(!error.contains(&url), "{error}");
+            if id == request_id {
+                assert!(error.contains(request_id), "{error}");
+            } else {
+                assert!(!error.contains("request ID"), "{error}");
+            }
+            server.abort();
+            let _ = server.await;
+        }
     }
 
     #[tokio::test]

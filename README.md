@@ -62,6 +62,20 @@ explicit unavailability. Logs can contain sensitive third-party text: restrict
 log-reading keys and render text safely. See the
 [API contract](FRONTEND_SPEC.md#persistent-log-viewing-apis).
 
+Service troubleshooting uses this existing shared Netcontrol stream, not
+separate per-service files. It includes Dynamic DNS check starts, successes
+(updated versus already current), failures with retry interval, and cancellation;
+MQTT connection attempts/establishment; Discord and Sando recovery; persisted
+upgrade job transitions; and newly observed/cleared service health alerts.
+Repeated identical active health alerts are not logged every sample. A failed
+native status collection preserves previous native alerts rather than claiming
+recovery. These are diagnostic events, not a delivery audit or a new alert API.
+On systemd appliances, stderr is also available locally:
+
+```sh
+sudo journalctl -u netcontrold --since "30 minutes ago" --no-pager
+```
+
 New socket records tagged `netcontrold` by journald are excluded from both local
 syslog history and remote forwarding; daemon diagnostics remain in the Netcontrol
 view and host journal. Existing history is not rewritten. Routine HTTP completion
@@ -1030,6 +1044,20 @@ Poll `GET /api/v1/services/dynamic-dns/status` (`state.read`) for per-entry stat
 last successful address, last check/update Unix seconds and redacted errors.
 See the [complete frontend contract](FRONTEND_SPEC.md#615-azure-dynamic-dns).
 There is no manual force-update action.
+
+For a failing entry, inspect its `error` and the matching `entry` in
+`GET /api/v1/logs/netcontrol` (`logs.read`) or the local journal above.
+Failures now retain safe transport categories (for example timeout, connection
+refusal, certificate failure or source-address unavailability when identifiable),
+the failed stage and HTTP status. Azure errors may also include recognized ARM
+codes, known Entra AADSTS codes (including wrong-secret versus expired-secret),
+and validated request/correlation/trace UUIDs for Azure-side investigation.
+Unrecognized provider codes, free-form messages, URLs, credentials and response
+bodies are never copied into these diagnostics. A malformed, oversized or
+unreadable diagnostic body leaves the original HTTP failure visible and reports
+that diagnostic limitation. Generic connection errors can still require host
+DNS/routing checks and provider-side logs; DNS lookups are not interface-bound.
+Check success means Azure control-plane reconciliation, not recursive propagation.
 
 Linux host mode, privileged interface binding, working host DNS/routing and
 outbound HTTPS to ipify (public detection only), `login.microsoftonline.com`

@@ -140,6 +140,13 @@ impl Status {
 
     fn delivery_succeeded(&mut self) {
         self.state = "ready";
+        self.clear_delivery_error();
+    }
+
+    fn clear_delivery_error(&mut self) {
+        if self.error.is_some() {
+            tracing::info!(component = "discord", "Discord delivery recovered");
+        }
         self.error = None;
     }
 }
@@ -302,7 +309,7 @@ impl Manager {
                     "Discord configuration changed after test delivery"
                 );
                 status.failed = "0".into();
-                status.error = None;
+                status.clear_delivery_error();
                 Ok(json!({
                     "delivered": true,
                     "backend_version": test.backend_version,
@@ -484,13 +491,14 @@ impl Manager {
     }
 
     fn discord_client() -> Result<Client> {
-        Ok(Client::builder()
+        Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .user_agent("netcontrol-discord")
-            .build()?)
+            .build()
+            .map_err(|error| crate::logs::http_error("Discord HTTPS client initialization", error))
     }
 
     async fn configuration_changed(&self, original: &DiscordConfig) {
@@ -553,10 +561,9 @@ async fn deliver(
         let mut response = match response {
             Ok(response) => response,
             Err(error) => {
-                return Ok(Outcome::Failed(format!(
-                    "Discord delivery failed: {}",
-                    error.without_url()
-                )));
+                return Ok(Outcome::Failed(
+                    crate::logs::http_error("Discord delivery failed", error).to_string(),
+                ));
             }
         };
         match response.status().as_u16() {
@@ -596,11 +603,9 @@ async fn deliver(
 
 async fn rate_limit_delay(response: &mut reqwest::Response) -> Result<Duration> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| error.without_url())?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        crate::logs::http_error("Discord rate-limit response read failed", error)
+    })? {
         ensure!(
             bytes.len() + chunk.len() <= 4096,
             "oversized Discord rate-limit response"

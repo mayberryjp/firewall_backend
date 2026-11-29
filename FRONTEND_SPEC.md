@@ -3443,6 +3443,26 @@ Repeated identical destination failures are not logged again until recovery or
 a changed error. Tracing JSON message fields remain diagnostic text, not stable
 client schemas. Genuine operation failures remain logged.
 
+Dynamic DNS also logs each scheduled check start/completion, whether it wrote or
+found the record already current, safe failures with retry interval/duration,
+and maintenance/configuration/shutdown cancellation. MQTT logs connection
+attempts and establishment; Discord and Sando log observed recovery; upgrades
+log persisted job-state transitions. The health monitor logs newly observed
+active alerts and their clearance, without copying raw component errors.
+Identical active alerts do not produce an event every two-second sample.
+Unavailable native collection preserves prior native alerts and does not log
+their clearance until successful observation. These events share the existing
+bounded Netcontrol stream and stderr/local systemd journal, with unchanged
+permissions, cursors and retention. There is no separate DDNS log endpoint.
+Logging itself does not enable services, retry delivery, force DNS updates or
+change transaction/rollback behavior.
+
+Outbound HTTP diagnostics for Dynamic DNS, Discord, Sando and software release
+checks/downloads use safe stage/transport classifications, HTTP status and OS
+error numbers when available, never library error text containing URLs or
+peer-controlled messages. They may remain generic when the library does not
+expose a typed cause. Treat these error strings as display text, not enums.
+
 Standalone helper/conversion/local-key CLI output and failures before logging
 initialization are not included in direct daemon history. The host journal
 still retains stderr, including early daemon failures; daemon-tagged forwards
@@ -4147,7 +4167,15 @@ on success or failure; `last_updated_at_unix` only after a successful Azure PUT
 response confirms the requested IP/TTL. A GET finding the record already current
 does not advance the update timestamp. Last address/timestamps may survive errors
 or pauses; settings replacement resets that entry's status. `error` is a nullable
-redacted string with stage/HTTP status, never upstream bodies/credentials/tokens.
+redacted string with stage/HTTP status and safe transport reasons, never upstream
+bodies/credentials/tokens. Azure HTTP failures may include allowlisted ARM codes,
+recognized Entra AADSTS codes and validated request/correlation/trace UUIDs.
+For example, AADSTS7000215 identifies an invalid client-secret value and
+AADSTS7000222 an expired secret. Unknown codes and all free-form provider messages
+are omitted; missing/unreadable/malformed/oversized diagnostic bodies do not hide
+the original HTTP status. The response schema, field types/nullability, permissions,
+polling and retry timing are unchanged. Render the complete error as escaped text;
+do not parse its prose. Match local diagnostic events by configured entry name.
 `current` means Azure control-plane state, **not** recursive DNS propagation.
 Poll every 5..10 seconds only while visible.
 

@@ -222,7 +222,10 @@ impl App {
             if let Some(status) = status {
                 managers.push((
                     name,
-                    status.unwrap_or_else(|_| json!({"state":"unavailable"})),
+                    status.unwrap_or_else(|error| {
+                        tracing::error!(component = name, %error, "managed service status collection failed");
+                        json!({"state":"unavailable","error":"managed service status collection failed"})
+                    }),
                 ));
             }
         }

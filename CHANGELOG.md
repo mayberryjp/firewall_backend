@@ -60,6 +60,17 @@
 
 ### Fixed
 
+- Close service observability gaps: persist Dynamic DNS attempt/result/failure/
+  cancellation diagnostics in the existing Netcontrol log and local journal;
+  distinguish safe transport and recognized Azure authentication/provider codes.
+  Add MQTT connection, Discord/Sando/release-check recovery, persisted upgrade
+  state and deduplicated health-alert transition events; report manager status
+  collection failures explicitly. Keep credentials, URLs and arbitrary provider
+  messages out of outbound HTTP diagnostics. Existing-contract diagnostic fix;
+  no API schema, retry, authorization or rollback changes; next automatic
+  calendar version.
+  [Optional frontend help 2026-11-29-01](docs/frontend-handoffs/2026-11-29.md#2026-11-29-01-service-diagnostics).
+
 - Remove the startup integration tests' bind/drop/rebind port race: use
   daemon-owned ephemeral HTTP/SSH ports and bounded listener-readiness events,
   while preserving HTTP, SSH identity, watchdog and failed-startup assertions.
