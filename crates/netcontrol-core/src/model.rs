@@ -339,6 +339,7 @@ pub struct DHCPClientConfig {
     pub client_id: String,
     pub hostname: String,
     pub route_metric: u32,
+    pub use_default_route: bool,
     pub use_mtu: bool,
     pub use_domains: String,
 }
@@ -349,6 +350,7 @@ impl Default for DHCPClientConfig {
             client_id: String::new(),
             hostname: String::new(),
             route_metric: 0,
+            use_default_route: true,
             use_mtu: false,
             use_domains: "no".into(),
         }

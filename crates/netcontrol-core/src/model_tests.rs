@@ -93,6 +93,42 @@ fn loopback_role_and_addressing_are_readonly_inventory_only() {
 }
 
 #[test]
+fn dhcp_default_route_policy_round_trips_and_rejects_non_booleans() {
+    let mut config = candidate();
+    config.interfaces[0].kind = "ethernet".into();
+    config.interfaces[0].addresses.clear();
+    config
+        .dhcp_clients
+        .insert("lan0".into(), Default::default());
+    for enabled in [true, false] {
+        config
+            .dhcp_clients
+            .get_mut("lan0")
+            .unwrap()
+            .use_default_route = enabled;
+        config.validate().unwrap();
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["dhcp_clients"]["lan0"]["use_default_route"], enabled);
+        assert_eq!(
+            serde_json::from_value::<Config>(saved.clone()).unwrap(),
+            config
+        );
+        for invalid in [json!(null), json!("false"), json!(0)] {
+            let mut value = saved.clone();
+            value["dhcp_clients"]["lan0"]["use_default_route"] = invalid;
+            assert!(serde_json::from_value::<Config>(value).is_err());
+        }
+        let mut omitted = saved;
+        omitted["dhcp_clients"]["lan0"]
+            .as_object_mut()
+            .unwrap()
+            .remove("use_default_route");
+        let defaulted: Config = serde_json::from_value(omitted).unwrap();
+        assert!(defaulted.dhcp_clients["lan0"].use_default_route);
+    }
+}
+
+#[test]
 fn vlan_dhcp_clients_allow_tagged_addressing_but_not_static_ipv4_or_relay() {
     let mut config: Config = serde_json::from_value(json!({
         "interfaces":[

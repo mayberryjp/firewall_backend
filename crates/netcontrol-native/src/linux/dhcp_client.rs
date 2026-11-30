@@ -46,6 +46,12 @@ impl Lease {
         now().is_ok_and(|time| time < self.acquired_at.saturating_add(u64::from(self.lifetime)))
     }
 
+    pub fn installed_routes(&self) -> impl Iterator<Item = &Route> {
+        self.routes
+            .iter()
+            .filter(|route| self.client.use_default_route || route.destination != "0.0.0.0/0")
+    }
+
     fn route(&self, configured: &Route) -> Result<Route> {
         let mut resolved = configured.clone();
         if configured.gateway != "dhcp" {
@@ -791,6 +797,73 @@ fn run(task: ClientTask) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dhcp_default_route_policy_preserves_learned_gateways_and_specific_routes() -> Result<()> {
+        let mut wire = DhcpV4Lease::default();
+        wire.yiaddr = "192.0.2.10".parse()?;
+        wire.subnet_mask = "255.255.255.0".parse()?;
+        wire.srv_id = "192.0.2.1".parse()?;
+        wire.lease_time_sec = 3600;
+        wire.gateways = Some(vec!["192.0.2.1".parse()?]);
+        let configured = Route {
+            destination: "0.0.0.0/0".into(),
+            gateway: "dhcp".into(),
+            interface: "wan0".into(),
+            table: 254,
+            metric: 10,
+        };
+        for classless in [false, true] {
+            if classless {
+                wire.classless_routes = Some(vec![
+                    mozim::DhcpV4ClasslessRoute {
+                        destination: Ipv4Addr::UNSPECIFIED,
+                        prefix_length: 0,
+                        router: "192.0.2.2".parse()?,
+                    },
+                    mozim::DhcpV4ClasslessRoute {
+                        destination: "203.0.113.0".parse()?,
+                        prefix_length: 24,
+                        router: "192.0.2.3".parse()?,
+                    },
+                ]);
+            }
+            for enabled in [true, false] {
+                let client = DHCPClientConfig {
+                    use_default_route: enabled,
+                    ..Default::default()
+                };
+                let lease = Lease::received("wan0", client.clone(), &wire)?;
+                assert_eq!(
+                    lease.installed_routes().count(),
+                    1 + usize::from(classless) + usize::from(enabled)
+                );
+                assert_eq!(
+                    lease
+                        .installed_routes()
+                        .any(|route| route.destination == "0.0.0.0/0"),
+                    enabled
+                );
+                assert_eq!(
+                    lease.route(&configured)?.gateway,
+                    if classless { "192.0.2.2" } else { "192.0.2.1" }
+                );
+                let directory = tempfile::tempdir()?;
+                let path = directory.path().join("lease.json");
+                write_json(&path, &lease)?;
+                let saved = read_valid_lease(&path, &client)?.context("saved lease missing")?;
+                assert_eq!(saved.routes, lease.routes);
+                assert_eq!(
+                    saved.installed_routes().count(),
+                    lease.installed_routes().count()
+                );
+                let mut changed = client;
+                changed.use_default_route = !enabled;
+                assert!(read_valid_lease(&path, &changed)?.is_none());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn dhcp_gateway_routes_resolve_only_from_matching_valid_leases() -> Result<()> {

@@ -6086,11 +6086,33 @@ and unrelated edits; dropping them disables DHCP or removes resolver settings.
 `dhcp_clients[interface]` fields are defaultable: `client_id` is empty (MAC
 identity) or hex encoding of 2..255 bytes including the identifier type;
 `hostname` is empty or a canonical hostname, max 253 characters; `route_metric`
-is integer 0..4294967295, default 0; `use_mtu` is boolean, default false;
+is integer 0..4294967295, default 0; `use_default_route` is boolean, default true;
+`use_mtu` is boolean, default false;
 `use_domains` is `no` (default), `route`, or `yes`. Clients require a configured
 Ethernet or VLAN interface, no enabled relay on it and no static IPv4 address in its
 address list. Static IPv6 may coexist. An administratively down NIC does not run
 a client. DHCP-supplied MTU must fit 1280..65535.
+
+Expose `use_default_route` as an **Accept DHCP default route** checkbox per client.
+When false, DHCP does not install any learned IPv4 `0.0.0.0/0` route in the main
+table, whether advertised by the Router option or classless route options
+121/249. Connected and non-default classless routes, addresses, DNS, MTU and
+lease renewal are unchanged. This is not a switch to reject all DHCP routes:
+more-specific advertised routes still apply. Explicit configured routes, including
+defaults with a literal gateway or `"gateway":"dhcp"`, are unaffected, as are
+foreign routes. Learned defaults remain available for explicit DHCP-gateway
+resolution and DHCP-mode gateway monitoring in its private probe tables.
+`route_metric` only changes preference; it does not suppress installation.
+Omission means true; null/non-booleans are rejected. Responses always include
+the field. Preserve false in drafts, full-config writes and revision restores.
+Save through the existing configuration transaction/confirmation workflow
+(`interfaces.write` plus ordinary transaction permissions), not the runtime retry
+action. Changing the setting restarts that interface's DHCP worker through the
+normal reconciliation path; its lease may be reacquired and connectivity can
+briefly change. Disabling removes this client's owned DHCP defaults; reenabling
+allows them again after acquisition. Do not remove routes owned by other managers
+or imply that the entire kernel table will then be default-free. Warn before
+disabling the last intended Internet/management default.
 
 `dns[interface]` has default-empty `servers: string[]` (up to 8 unique canonical
 IPv4/IPv6 unicast or loopback literals, no zones/ports/TLS names) and
@@ -6125,6 +6147,9 @@ objects keyed by NIC name. A lease contains the configured `client`, IPv4 CIDR
 `rebinding` (seconds), `routes: Route[]`, `dns: string[]`, `domain: string`, and
 `mtu: number | null`. Errors are strings keyed by NIC. Missing lease means no
 currently recorded lease, not a static fallback or an empty successful renewal.
+`leases[interface].routes` contains learned routes, including defaults even when
+`client.use_default_route` is false; it is not an installed-route inventory.
+Use the native routing-table observation to show installed kernel routes.
 Native runtime only: simulator does not fabricate real leases; treat an absent
 `dhcp_clients` runtime property as unsupported/simulated, not as a native sample.
 
@@ -8793,6 +8818,7 @@ interface DHCPClientConfig {
   client_id: string;
   hostname: string;
   route_metric: number;
+  use_default_route: boolean; // default true; automatic installation only
   use_mtu: boolean;
   use_domains: "no" | "route" | "yes";
 }

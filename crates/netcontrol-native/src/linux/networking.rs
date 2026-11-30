@@ -2598,7 +2598,7 @@ pub async fn dhcp_lease(
             }
             let (table, metric, prefix) = route_key(message)?;
             ensure!(
-                !lease.routes.iter().any(|route| route.table == table
+                !lease.installed_routes().any(|route| route.table == table
                     && route.metric == metric
                     && route.destination == prefix),
                 "DHCP route {prefix} conflicts with a route not owned by this client"
@@ -2635,7 +2635,7 @@ pub async fn dhcp_lease(
             .attributes
             .retain(|attribute| !matches!(attribute, RouteAttribute::PrefSource(_)));
         let observed = decode_route(&decoded, &names)?;
-        if !next.is_some_and(|lease| lease.routes.contains(&observed)) {
+        if !next.is_some_and(|lease| lease.installed_routes().any(|route| *route == observed)) {
             handle
                 .route()
                 .del(message)
@@ -2688,7 +2688,7 @@ pub async fn dhcp_lease(
             .with_context(|| format!("configure DHCP address {} on {name}", lease.address))?;
     }
     if let Some(lease) = next {
-        let mut routes: Vec<_> = lease.routes.iter().collect();
+        let mut routes: Vec<_> = lease.installed_routes().collect();
         routes.sort_by_key(|route| !route.gateway.is_empty());
         for route in routes {
             let (destination, length) = parse_prefix(&route.destination, true)?;
@@ -2767,7 +2767,7 @@ pub async fn verify_dhcp(
         .filter(|(name, lease)| {
             lease.valid() && network.dhcp_clients.get(*name) == Some(&lease.client)
         })
-        .flat_map(|(_, lease)| lease.routes.clone())
+        .flat_map(|(_, lease)| lease.installed_routes().cloned())
         .collect();
     let mut observed = Vec::new();
     let routes: Vec<RouteMessage> = handle

@@ -1377,6 +1377,12 @@ Discovery remains read-only: `GET /api/v1/interfaces/discovered` inventories liv
 links, while `GET /api/v1/interfaces` returns managed configuration. DHCP settings
 and static DNS are stored in top-level `dhcp_clients` and `dns` maps; active leases
 are separate in `GET /api/v1/runtime` under `dhcp_clients`. There is no DNS server.
+Set `dhcp_clients[interface].use_default_route` to `false` through a configuration
+transaction to keep DHCP addressing without automatically installing its default
+route (default `true`). Connected/non-default DHCP routes and DNS remain enabled.
+Explicit configured defaults, including `"gateway":"dhcp"`, and DHCP gateway
+monitors still work; learned defaults remain visible in runtime lease data.
+This does not delete defaults installed by other network managers.
 Routes may target main table `254` or reserved tables `10000..19999`.
 
 The [frontend contract](FRONTEND_SPEC.md) records API fields, endpoints,

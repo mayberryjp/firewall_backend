@@ -651,6 +651,17 @@ address/route/persistence convergence. Renewal, rebind, NAK, expiry, bounded wor
 shutdown and restart are implemented using a locally patched Apache-2.0 mozim
 engine; its optional second netlink implementation is disabled.
 
+Per-client `use_default_route` (boolean, default true) controls automatic
+installation of learned IPv4 defaults from Router/classless options. False
+filters only `0.0.0.0/0` from DHCP kernel installation, ownership-conflict checks
+and expected-route verification. Reconciliation removes obsolete protocol-243
+defaults on that interface while preserving connected/non-default routes.
+Lease storage/runtime retain all learned routes for explicit `"gateway":"dhcp"`
+routes and private DHCP-monitor probes. Configured protocol-242 defaults and
+foreign defaults are not suppressed. Setting changes use normal transaction,
+worker restart, lease persistence and rollback paths; address reacquisition may
+briefly interrupt connectivity. No DHCP-server setting or external client is needed.
+
 Enabled IPv4 static routes on a DHCP-managed interface depend on its valid,
 matching lease. They remain in saved/returned configuration while suspended
 without a lease; they are not installed or expected by native verification until

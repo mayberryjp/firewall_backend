@@ -16,6 +16,12 @@
 
 ### Added
 
+- Add per-interface `dhcp_clients[interface].use_default_route` (boolean, default
+  true) to suppress automatic DHCPv4 defaults while retaining addressing,
+  connected/non-default routes, explicit DHCP-gateway routes and gateway monitors.
+  Additive configuration contract; next automatic calendar version.
+  [Required frontend checkbox 2026-12-01-01](docs/frontend-handoffs/2026-12-01.md#2026-12-01-01-accept-dhcp-default-route).
+
 - Add separate server-side host/policy force sync endpoints and frontend actions.
   One-time sync works with automatic sync disabled, preserving both flags and
   browser import reports. Require full read/Sando/firewall/transaction authority,

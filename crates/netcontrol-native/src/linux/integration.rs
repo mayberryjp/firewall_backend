@@ -3874,6 +3874,53 @@ fn native_dhcp_installs_connected_route_before_default_gateway() -> Result<()> {
             let mut renewed = lease.clone();
             renewed.lifetime = 7200;
             networking::dhcp_lease(handle, "dhcp0", Some(&lease), Some(&renewed), &addressing, false).await?;
+            let mut suppressed = renewed.clone();
+            suppressed.client.use_default_route = false;
+            suppressed.routes.push(crate::model::Route {
+                destination: "203.0.113.0/24".into(), gateway: "192.0.2.1".into(),
+                interface: "dhcp0".into(), table: 254, metric: 0,
+            });
+            networking::dhcp_lease(handle, "dhcp0", Some(&renewed), Some(&suppressed), &addressing, false).await?;
+            let config: Config = serde_json::from_value(json!({
+                "interfaces":[{"name":"dhcp0","kind":"ethernet","role":"wan","mtu":1500,"up":true}],
+                "dhcp_clients":{"dhcp0":{"use_default_route":false}}
+            }))?;
+            let network = Network::parse(&config.operational_value()?)?;
+            let mut state = dhcp_client::State::default();
+            state.leases.insert("dhcp0".into(), suppressed.clone());
+            networking::verify_dhcp(handle, &network, &state).await?;
+            let routes: Vec<_> = handle.route().get(crate::linux::networking::route_query(IpVersion::V4)).execute().try_collect().await?;
+            let owned: Vec<_> = routes.iter().filter(|route| route.header.protocol == RouteProtocol::Other(dhcp_client::PROTOCOL)).collect();
+            assert_eq!(owned.len(), 2);
+            assert!(owned.iter().all(|route| route.header.destination_prefix_length == 24));
+
+            // A suppressed learned default must not conflict with or remove an operator's route.
+            let foreign = rtnetlink::RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                .destination_prefix("0.0.0.0".parse()?, 0).gateway("192.0.2.1".parse()?)
+                .output_interface(index).priority(0).protocol(RouteProtocol::Other(99)).build();
+            handle.route().add(foreign.clone()).execute().await?;
+            networking::dhcp_lease(handle, "dhcp0", Some(&suppressed), Some(&suppressed), &addressing, false).await?;
+            networking::verify_dhcp(handle, &network, &state).await?;
+            let routes: Vec<_> = handle.route().get(crate::linux::networking::route_query(IpVersion::V4)).execute().try_collect().await?;
+            assert!(routes.iter().any(|route| route.header.protocol == RouteProtocol::Other(99)));
+            handle.route().del(foreign).execute().await?;
+
+            let mut explicit = addressing.clone();
+            explicit.routes = serde_json::from_value(json!([
+                {"destination":"0.0.0.0/0","gateway":"dhcp","interface":"dhcp0","table":254,"metric":0}
+            ]))?;
+            networking::dhcp_lease(handle, "dhcp0", Some(&suppressed), Some(&suppressed), &explicit, false).await?;
+            networking::verify_dhcp(handle, &network, &state).await?;
+            let routes: Vec<_> = handle.route().get(crate::linux::networking::route_query(IpVersion::V4)).execute().try_collect().await?;
+            assert!(routes.iter().any(|route| route.header.protocol == RouteProtocol::Other(crate::model::PROTOCOL)
+                && route.header.destination_prefix_length == 0));
+            networking::dhcp_lease(handle, "dhcp0", Some(&suppressed), None, &explicit, false).await?;
+
+            // Restoring the previous policy restores its learned default without saved-state changes.
+            networking::dhcp_lease(handle, "dhcp0", None, Some(&renewed), &addressing, false).await?;
+            let routes: Vec<_> = handle.route().get(crate::linux::networking::route_query(IpVersion::V4)).execute().try_collect().await?;
+            assert!(routes.iter().any(|route| route.header.protocol == RouteProtocol::Other(dhcp_client::PROTOCOL)
+                && route.header.destination_prefix_length == 0));
             networking::dhcp_lease(handle, "dhcp0", Some(&renewed), None, &addressing, false).await?;
             let addresses: Vec<_> = handle.address().get().set_link_index_filter(index)
                 .execute().try_collect().await?;

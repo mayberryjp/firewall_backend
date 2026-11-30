@@ -733,6 +733,29 @@ mod tests {
     }
 
     #[test]
+    fn dhcp_gateway_monitor_uses_learned_default_when_installation_is_disabled() {
+        let mut config = configuration();
+        config
+            .dhcp_clients
+            .get_mut("wan0")
+            .unwrap()
+            .use_default_route = false;
+        let current = lease(&config, "wan0", "198.51.100.2/24", "198.51.100.1");
+        assert!(
+            !current
+                .installed_routes()
+                .any(|route| route.destination == "0.0.0.0/0")
+        );
+        let mut state = dhcp_client::State::default();
+        state.leases.insert("wan0".into(), current);
+        let path = resolve(&config.gateway_monitors[0], FIRST_TABLE, &state, &config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(path.gateway, "198.51.100.1");
+        assert_eq!(path.table, FIRST_TABLE);
+    }
+
+    #[test]
     #[ignore = "requires NETCONTROL_INTEGRATION=1 and isolated Linux namespace/net_admin/raw privileges"]
     fn dhcp_gateway_workers_follow_leases_without_cross_wan_fallback() -> Result<()> {
         ensure!(
