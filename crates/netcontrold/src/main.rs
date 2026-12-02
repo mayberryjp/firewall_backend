@@ -513,6 +513,12 @@ async fn run(options: Options) -> Result<()> {
         sando.clone(),
     )?;
     App::attach_discord(&mut app, discord.clone())?;
+    let drop_export = netcontrold::drop_export::Manager::open(
+        &appended(&options.state, ".drop-export"),
+        engine.clone(),
+        mqtt_mode == netcontrold::mqtt::Mode::Native,
+    )?;
+    App::attach_drop_export(&mut app, drop_export.clone())?;
     let system_mode = if mqtt_mode == netcontrold::mqtt::Mode::Simulated {
         netcontrold::host_system::Mode::Simulated
     } else if mqtt_mode == netcontrold::mqtt::Mode::Native {
@@ -525,15 +531,16 @@ async fn run(options: Options) -> Result<()> {
     let watchdog = Arc::new(netcontrold::watchdog::Watchdog::from_environment()?);
     let (restart_tx, restart_rx) = tokio::sync::watch::channel(false);
     let restart_requested = restart_rx.clone();
-    let controls: std::collections::BTreeMap<_, _> = ["mqtt", "dynamic-dns", "discord", "system"]
-        .into_iter()
-        .map(|name| {
-            (
-                name.to_string(),
-                Arc::new(netcontrold::processes::Control::new(name)),
-            )
-        })
-        .collect();
+    let controls: std::collections::BTreeMap<_, _> =
+        ["mqtt", "dynamic-dns", "discord", "drop-export", "system"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    Arc::new(netcontrold::processes::Control::new(name)),
+                )
+            })
+            .collect();
     App::attach_processes(
         &mut app,
         controls.clone(),
@@ -568,6 +575,15 @@ async fn run(options: Options) -> Result<()> {
             .await
     });
     let (mqtt_stop, mqtt_receiver) = tokio::sync::watch::channel(false);
+    let (drop_export_stop, drop_export_receiver) = tokio::sync::watch::channel(false);
+    let drop_export_control = controls["drop-export"].clone();
+    let drop_export_task = tokio::spawn(async move {
+        drop_export_control
+            .run(drop_export_receiver, move |receiver| {
+                drop_export.clone().run(receiver)
+            })
+            .await
+    });
     let (discord_stop, discord_receiver) = tokio::sync::watch::channel(false);
     let discord_control = controls["discord"].clone();
     let discord_task = tokio::spawn(async move {
@@ -631,6 +647,7 @@ async fn run(options: Options) -> Result<()> {
         ("mqtt", mqtt_task.abort_handle()),
         ("dynamic_dns", dynamic_dns_task.abort_handle()),
         ("discord", discord_task.abort_handle()),
+        ("drop_export", drop_export_task.abort_handle()),
         ("system", system_task.abort_handle()),
         ("release_check", release_task.abort_handle()),
         ("sando_sync", sando_task.abort_handle()),
@@ -801,11 +818,15 @@ async fn run(options: Options) -> Result<()> {
     let _ = mqtt_stop.send(true);
     let _ = dynamic_dns_stop.send(true);
     let _ = discord_stop.send(true);
+    let _ = drop_export_stop.send(true);
     let _ = system_stop.send(true);
     let _ = release_stop.send(true);
     let _ = sando_stop.send(true);
     signals.abort();
     mqtt_task.await.context("MQTT worker shutdown failed")??;
+    drop_export_task
+        .await
+        .context("drop export worker shutdown failed")??;
     discord_task
         .await
         .context("Discord worker shutdown failed")??;

@@ -135,6 +135,24 @@ joins the receiver, retaining history/IDs/first-seen identities and all drop
 verdicts/counters. Re-enable requires available logging kernel support and
 exclusive group 100; it cannot recover missed traffic or Discord alerts.
 
+Dedicated HTTP export uses `firewall.drop_export` and the existing in-process
+capture, not journald/syslog or an external forwarder. A configured destination
+prevents disabling capture (`422`); remove the destination first or in the same
+transaction. The receiver must accept authenticated JSON batches at
+`POST /v1/firewall/drops`, return `204`, and deduplicate `event_id` UUIDs.
+Provision the bearer token through `POST /api/v1/services/drop-export/tokens`
+with `firewall.write`; only the returned reference belongs in configuration.
+Keep `<state>.drop-export` with owner-only permissions in configuration backups.
+Startup rejects unavailable referenced credentials; no credential reset/fallback.
+Outbound HTTP(S) uses host networking, no ambient proxy or redirects; ensure DNS,
+routing and the collector's TLS certificate work from the daemon host. HTTPS
+is strongly recommended; explicitly choosing HTTP sends tokens/metadata unencrypted.
+Simulator and lab-namespace-only deployments cannot enable this host exporter.
+Both capture/export queues are bounded at 4096 records each, with no export disk
+spool, history replay or restart guarantee. Monitor the
+[export status and retry contract](../FRONTEND_SPEC.md#http-firewall-drop-export);
+existing NFLOG capture loss/rate limits still apply.
+
 The enabled in-process receiver runs in the managed network namespace and
 requires the existing `CAP_NET_ADMIN` and namespace-entry privileges. Do not bind
 another collector to group 100 there. Only Netcontrol's owned input/forwarding

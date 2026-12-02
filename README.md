@@ -471,6 +471,22 @@ Retention is at most 4096 records in eight bounded segments; collection retains
 at most 100 records/second and reports loss/error indicators. This is best-effort
 diagnostic history, not a complete security audit or packet capture. Accepted
 traffic, other firewall owners and non-firewall drops are excluded.
+An optional dedicated [HTTP drop exporter](FRONTEND_SPEC.md#http-firewall-drop-export)
+sends newly captured drops as JSON batches to a custom `/v1/firewall/drops`
+receiver, with a privately stored bearer token. Configure
+`firewall.drop_export:{"url":"https://collector.example/v1/firewall/drops","token_ref":"0123456789abcdef0123456789abcdef"}`
+through the usual confirmed transaction; first upload the token using
+`POST /api/v1/services/drop-export/tokens` (`firewall.write`). Remove the
+destination or set it to null to disable export. Capture must remain enabled
+while a destination exists. General syslog is unaffected and receives no drops.
+All captured categories are exported, including broadcasts and TCP closures,
+subject to the existing capture rate/loss bounds. Delivery uses bounded memory
+queues, not a durable spool or history replay; outages, overflow, destination
+changes and restart can lose events. The receiver must deduplicate UUIDs.
+Inspect `GET /api/v1/services/drop-export/status` (`state.read`) for delivery,
+queue and loss/error indicators. Prefer HTTPS: HTTP exposes bearer credentials
+and drop metadata in plaintext. Back up the owner-only `<state>.drop-export`
+token directory alongside the configuration; missing referenced tokens fail startup.
 See the [API contract](FRONTEND_SPEC.md#firewall-deny-log) and
 [kernel/storage prerequisites](docs/BUILD_AND_INSTALL.md#firewall-deny-logging).
 

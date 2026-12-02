@@ -98,6 +98,7 @@ pub struct App {
     mqtt: Option<Arc<crate::mqtt::Manager>>,
     dynamic_dns: Option<Arc<crate::dynamic_dns::Manager>>,
     discord: Option<Arc<crate::discord::Manager>>,
+    drop_export: Option<Arc<crate::drop_export::Manager>>,
     system: Option<Arc<crate::host_system::Manager>>,
     processes: std::collections::BTreeMap<String, Arc<crate::processes::Control>>,
     daemon_restart: Option<tokio::sync::watch::Sender<bool>>,
@@ -119,6 +120,7 @@ impl App {
             mqtt: None,
             dynamic_dns: None,
             discord: None,
+            drop_export: None,
             system: None,
             processes: Default::default(),
             daemon_restart: None,
@@ -211,6 +213,10 @@ impl App {
                 self.discord.as_ref().map(|manager| manager.status()),
             ),
             (
+                "drop_export",
+                self.drop_export.as_ref().map(|manager| manager.status()),
+            ),
+            (
                 "dynamic_dns",
                 self.dynamic_dns.as_ref().map(|manager| manager.status()),
             ),
@@ -256,6 +262,15 @@ impl App {
         Arc::get_mut(app)
             .context("application is already shared")?
             .discord = Some(manager);
+        Ok(())
+    }
+    pub fn attach_drop_export(
+        app: &mut Arc<Self>,
+        manager: Arc<crate::drop_export::Manager>,
+    ) -> Result<()> {
+        Arc::get_mut(app)
+            .context("application is already shared")?
+            .drop_export = Some(manager);
         Ok(())
     }
     pub fn attach_system(
@@ -1023,7 +1038,9 @@ fn api(
                     Err(error) => fail(503, &error.to_string(), true),
                 };
             }
-            if ["mqtt", "dynamic-dns", "discord", "system"].contains(&input.target.as_str()) {
+            if ["mqtt", "dynamic-dns", "discord", "drop-export", "system"]
+                .contains(&input.target.as_str())
+            {
                 return fail(503, "managed task is unavailable", true);
             }
             let reply = engine.restart_process(&input.target);
@@ -1072,6 +1089,69 @@ fn api(
             Ok(()) => (),
             Err(_) => return fail(503, "upgrade state unavailable", true),
         }
+    }
+    if matches!(
+        path,
+        "/api/v1/services/drop-export/status" | "/api/v1/services/drop-export/tokens"
+    ) {
+        let upload = path.ends_with("/tokens");
+        let permission = if upload {
+            "firewall.write"
+        } else {
+            "state.read"
+        };
+        if !credential
+            .permissions
+            .iter()
+            .any(|value| value == permission)
+        {
+            return fail(403, "insufficient drop export permission", true);
+        }
+        if method != if upload { "POST" } else { "GET" } {
+            return fail(405, "unsupported drop export method", true);
+        }
+        if !query.is_empty() || (!upload && !body.is_empty()) {
+            return fail(
+                400,
+                "drop export endpoint accepts no query or GET body",
+                true,
+            );
+        }
+        let Some(manager) = &app.drop_export else {
+            return fail(503, "drop export manager unavailable", true);
+        };
+        if !upload {
+            return match manager.status() {
+                Ok(status) => response(200, status),
+                Err(_) => fail(503, "drop export status unavailable", true),
+            };
+        }
+        if engine.configuration_busy() {
+            return fail(409, "configuration transaction or upgrade is active", true);
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TokenRequest {
+            token: String,
+        }
+        let Ok(input) = serde_json::from_slice::<TokenRequest>(&body) else {
+            return fail(400, "expected JSON object with token string", true);
+        };
+        let token = zeroize::Zeroizing::new(input.token);
+        if let Err(error) = crate::drop_export::validate_token(&token) {
+            return fail(400, &error.to_string(), true);
+        }
+        return match manager.create_token(&mut engine, &token) {
+            Ok(reference) => response(201, json!({"token_ref":reference})),
+            Err(error) => {
+                tracing::error!(%error, "drop export token could not be stored");
+                fail(
+                    503,
+                    "drop export token storage unavailable; requires native host mode and fewer than 256 stored tokens",
+                    true,
+                )
+            }
+        };
     }
     if matches!(
         path,

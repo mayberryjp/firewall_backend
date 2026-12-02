@@ -16,6 +16,13 @@
 
 ### Added
 
+- Add optional, dedicated HTTP JSON firewall-drop export with private bearer
+  token references, UUID-stable retries, bounded memory queues, batch splitting,
+  Retry-After/backoff, capture-enable validation and observable delivery/loss
+  status. General syslog is unchanged. Additive configuration/API contract with
+  an enabled-capture requirement; next automatic calendar version.
+  [Required frontend coordination 2026-12-02-01](docs/frontend-handoffs/2026-12-02.md#2026-12-02-01-http-firewall-drop-export).
+
 - Add per-interface `dhcp_clients[interface].use_default_route` (boolean, default
   true) to suppress automatic DHCPv4 defaults while retaining addressing,
   connected/non-default routes, explicit DHCP-gateway routes and gateway monitors.

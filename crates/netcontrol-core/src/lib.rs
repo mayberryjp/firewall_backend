@@ -3,6 +3,8 @@ mod bgp;
 mod deny_log;
 mod dhcp_relay;
 mod diagnostics;
+mod drop_export;
+pub use drop_export::{DROP_EXPORT_QUEUE_LIMIT, DropExportBatch, DropExportConfig};
 mod logs;
 pub use logs::{
     DiskLog, LOG_MESSAGE_BYTES, LOG_PAGE_BYTES, LOG_SEGMENT_BYTES, LOG_SEGMENTS, LogCursorAhead,
@@ -148,6 +150,13 @@ pub trait Backend: Send {
     }
     fn first_firewall_drops(&mut self, _config: &DiscordConfig) -> Result<Vec<DenyRecord>> {
         anyhow::bail!("first-seen firewall drops require the native Linux backend")
+    }
+    fn take_drop_exports(
+        &mut self,
+        _config: &DropExportConfig,
+        _limit: usize,
+    ) -> Result<DropExportBatch> {
+        anyhow::bail!("firewall drop export requires the native Linux backend")
     }
     fn bgp_status(&mut self, config: &Config) -> Result<Value> {
         let runtime = self.runtime(config)?;

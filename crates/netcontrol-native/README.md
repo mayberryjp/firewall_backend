@@ -230,6 +230,17 @@ Disabled capture releases group 100, retains history and first-seen identities,
 and reports `capture.status:"disabled"`. Discord capture consumption is
 unavailable until re-enabled; missed traffic is not reconstructed.
 
+An optional `firewall.drop_export` HTTP destination requires enabled capture.
+The capture worker also enqueues each admitted parsed drop into a bounded
+4096-record in-memory queue, independently of local-history/Discord filters.
+The daemon drains batches without doing HTTP or waiting on the receiver in the
+NFLOG thread. Queue overflow discards new exports, not local history or firewall
+verdicts. Changing/removing the destination clears pending capture exports and
+counts them as discarded, including apply/rollback/recovery paths.
+Restart starts with an empty export queue; retained history is never replayed.
+The daemon has a second bounded retry queue and cancels in-flight requests on
+configuration changes/shutdown. See the [wire/lifecycle contract](../../FRONTEND_SPEC.md#http-firewall-drop-export).
+
 When enabled, the owned namespace-pinned NFLOG receiver reserves group 100 and runs inside
 Rust; no ulogd, journal scraper or syslog dependency. Every managed input/forward
 drop expression logs before its verdict; terminal log-and-drop rules cover chain

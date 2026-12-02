@@ -407,6 +407,8 @@ pub struct Firewall {
     pub rpf_mode: RpfMode,
     #[serde(default = "yes")]
     pub drop_logging_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drop_export: Option<crate::DropExportConfig>,
     #[serde(default = "yes")]
     pub allow_all_icmp: bool,
     #[serde(default = "accept")]
@@ -423,6 +425,7 @@ impl Default for Firewall {
         Self {
             rpf_mode: RpfMode::default(),
             drop_logging_enabled: true,
+            drop_export: None,
             allow_all_icmp: true,
             policy: accept(),
             rules: vec![],
@@ -1143,6 +1146,13 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         self.software.validate()?;
+        if let Some(export) = &self.firewall.drop_export {
+            ensure!(
+                self.firewall.drop_logging_enabled,
+                "firewall drop export requires drop_logging_enabled"
+            );
+            export.validate(self.ipv6_enabled)?;
+        }
         self.sando.validate()?;
         self.bgp.validate(self)?;
         self.mdns.validate(self)?;

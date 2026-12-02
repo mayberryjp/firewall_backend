@@ -392,6 +392,7 @@ pub struct Engine {
     mqtt_passwords: Option<BTreeSet<String>>,
     dynamic_dns_secrets: Option<BTreeSet<String>>,
     discord_webhooks: Option<BTreeSet<String>>,
+    drop_export_tokens: Option<BTreeSet<String>>,
     timezone_check: Option<TimezoneCheck>,
     confirmation_timer: Option<Instant>,
     configuration_changes: tokio::sync::watch::Sender<()>,
@@ -506,6 +507,7 @@ impl Engine {
             mqtt_passwords: None,
             dynamic_dns_secrets: None,
             discord_webhooks: None,
+            drop_export_tokens: None,
             timezone_check: None,
             confirmation_timer,
             configuration_changes: tokio::sync::watch::Sender::new(()),
@@ -1613,6 +1615,22 @@ impl Engine {
         self.discord_webhooks = references;
     }
 
+    pub fn configure_drop_export(&mut self, references: Option<BTreeSet<String>>) {
+        self.drop_export_tokens = references;
+    }
+
+    pub fn take_drop_exports(
+        &mut self,
+        config: &crate::DropExportConfig,
+        limit: usize,
+    ) -> Result<crate::DropExportBatch> {
+        ensure!(
+            self.state.desired.firewall.drop_export.as_ref() == Some(config),
+            "firewall drop export configuration changed"
+        );
+        self.backend.take_drop_exports(config, limit)
+    }
+
     pub fn first_firewall_drops(
         &mut self,
         config: &crate::DiscordConfig,
@@ -1898,6 +1916,23 @@ impl Engine {
         // Ownership capture changes only missing kernel keys; existing private
         // credentials are loaded by daemon managers after startup reconciliation.
         let validate_credentials = !matches!(mode, ApplyMode::KernelOwnership);
+        if validate_credentials
+            && r.config
+                .firewall
+                .drop_export
+                .as_ref()
+                .is_some_and(|export| {
+                    !self
+                        .drop_export_tokens
+                        .as_ref()
+                        .is_some_and(|refs| refs.contains(&export.token_ref))
+                })
+        {
+            return Err(ApiError::new(
+                422,
+                "drop export backend or token reference is unavailable",
+            ));
+        }
         if validate_credentials
             && (r.config.discord.enabled || !r.config.discord.webhook_ref.is_empty())
             && !self

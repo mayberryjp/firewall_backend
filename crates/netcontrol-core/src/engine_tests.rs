@@ -5828,6 +5828,7 @@ fn drop_logging_permissions_confirmation_persistence_and_rollback() {
             403
         );
     }
+
     let reply = submit(&mut engine, disabled.clone());
     assert_eq!(reply.status, 202, "{}", reply.body);
     assert_eq!(
@@ -5866,6 +5867,77 @@ fn drop_logging_permissions_confirmation_persistence_and_rollback() {
         200
     );
     assert!(engine.saved_configuration().firewall.drop_logging_enabled);
+}
+
+#[test]
+fn drop_export_authorization_private_reference_persistence_and_rollback() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let mut candidate = engine.saved_configuration().clone();
+    let export = crate::DropExportConfig {
+        url: "https://collector.example/v1/firewall/drops".into(),
+        token_ref: "b".repeat(32),
+    };
+    candidate.firewall.drop_export = Some(export.clone());
+    assert_eq!(submit(&mut engine, candidate.clone()).status, 422);
+    engine.configure_drop_export(Some([export.token_ref.clone()].into()));
+    for missing in ["transactions.write", "firewall.write"] {
+        let permissions: Vec<_> = all().into_iter().filter(|p| p != missing).collect();
+        let body = serde_json::to_vec(&json!({"base_revision":engine.state.revision,"confirm_timeout_seconds":30,"config":candidate})).unwrap();
+        assert_eq!(
+            engine
+                .request(
+                    "POST",
+                    "/api/v1/transactions",
+                    "",
+                    "limited",
+                    &permissions,
+                    &body
+                )
+                .status,
+            403
+        );
+    }
+    let mut invalid = candidate.clone();
+    invalid.firewall.drop_logging_enabled = false;
+    assert_eq!(submit(&mut engine, invalid).status, 422);
+    let pending = submit(&mut engine, candidate.clone());
+    assert_eq!(pending.status, 202, "{}", pending.body);
+    assert_eq!(
+        confirm(&mut engine, pending.body["id"].as_str().unwrap()).status,
+        200
+    );
+    drop(engine);
+    let mut engine = Engine::open(
+        &fixture.path(),
+        Box::new(Simulator::with_config(candidate.clone()).unwrap()),
+    )
+    .unwrap();
+    engine.configure_drop_export(Some([export.token_ref.clone()].into()));
+    assert_eq!(
+        engine.saved_configuration().firewall.drop_export.as_ref(),
+        Some(&export)
+    );
+    candidate.firewall.drop_export = None;
+    let pending = submit(&mut engine, candidate);
+    assert_eq!(pending.status, 202, "{}", pending.body);
+    assert_eq!(
+        request(
+            &mut engine,
+            "POST",
+            &format!(
+                "/api/v1/transactions/{}/rollback",
+                pending.body["id"].as_str().unwrap()
+            ),
+            Value::Null
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        engine.saved_configuration().firewall.drop_export.as_ref(),
+        Some(&export)
+    );
 }
 
 #[test]

@@ -838,6 +838,13 @@ impl Native {
         let original_ipv6 = ownership.ipv6_original.clone();
         let takeover_network = after.clone();
         let logging = crate::firewall_plan::drop_logging_enabled(&after.firewall)?;
+        let export = serde_json::from_value::<netcontrol_core::Firewall>(after.firewall.clone())?
+            .drop_export;
+        ensure!(
+            logging || export.is_none(),
+            "firewall drop export requires drop_logging_enabled"
+        );
+        self.deny_log.configure_export(export)?;
         if logging {
             self.deny_log.configure(true)?;
         }
@@ -1684,6 +1691,14 @@ impl Backend for Native {
         self.check_scope()?;
         self.deny_log.snapshot(query)
     }
+    fn take_drop_exports(
+        &mut self,
+        config: &netcontrol_core::DropExportConfig,
+        limit: usize,
+    ) -> Result<netcontrol_core::DropExportBatch> {
+        self.check_scope()?;
+        self.deny_log.take_exports(config, limit)
+    }
     fn first_firewall_drops(
         &mut self,
         config: &netcontrol_core::DiscordConfig,
@@ -2501,6 +2516,14 @@ impl Backend for Native {
         {
             let network = Network::parse(&value)?;
             let logging = crate::firewall_plan::drop_logging_enabled(&network.firewall)?;
+            let export =
+                serde_json::from_value::<netcontrol_core::Firewall>(network.firewall.clone())?
+                    .drop_export;
+            ensure!(
+                logging || export.is_none(),
+                "firewall drop export requires drop_logging_enabled"
+            );
+            self.deny_log.configure_export(export)?;
             if logging {
                 self.deny_log.configure(true)?;
             }

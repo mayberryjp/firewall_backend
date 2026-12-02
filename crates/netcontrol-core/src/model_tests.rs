@@ -2366,7 +2366,6 @@ fn drop_logging_defaults_enabled_and_requires_boolean() {
             true
         );
     }
-
     let config: Config = serde_json::from_value(serde_json::json!({
         "firewall":{"drop_logging_enabled":false}
     }))
@@ -2389,6 +2388,43 @@ fn drop_logging_defaults_enabled_and_requires_boolean() {
         );
     }
 }
+#[test]
+fn drop_export_requires_capture_and_valid_destination_and_reference() {
+    let mut config = Config::empty();
+    assert!(config.firewall.drop_export.is_none());
+    config.firewall.drop_export = Some(crate::DropExportConfig {
+        url: "https://collector.example/v1/firewall/drops".into(),
+        token_ref: "a".repeat(32),
+    });
+    config.validate().unwrap();
+    let encoded = config.operational_value().unwrap();
+    assert_eq!(serde_json::from_value::<Config>(encoded).unwrap(), config);
+    config.firewall.drop_logging_enabled = false;
+    assert!(config.validate().is_err());
+    config.firewall.drop_logging_enabled = true;
+    for url in [
+        "ftp://collector.example/v1/firewall/drops",
+        "https://user:token@collector.example/v1/firewall/drops",
+        "https://collector.example/other",
+        "https://collector.example/v1/firewall/drops?token=hidden",
+        "https://collector.example/v1/firewall/drops#fragment",
+        "http://[::1]/v1/firewall/drops",
+    ] {
+        config.firewall.drop_export.as_mut().unwrap().url = url.into();
+        assert!(config.validate().is_err(), "{url}");
+    }
+    config.ipv6_enabled = true;
+    config.validate().unwrap();
+    config.firewall.drop_export.as_mut().unwrap().token_ref = "not-a-reference".into();
+    assert!(config.validate().is_err());
+    for invalid in [
+        json!({"url":"http://127.0.0.1/v1/firewall/drops"}),
+        json!({"url":"http://127.0.0.1/v1/firewall/drops","token_ref":"a".repeat(32),"token":"synthetic"}),
+    ] {
+        assert!(serde_json::from_value::<crate::DropExportConfig>(invalid).is_err());
+    }
+}
+
 #[test]
 fn rpf_mode_defaults_disabled_and_rejects_obsolete_or_invalid_fields() {
     assert_eq!(RpfMode::default(), RpfMode::Disabled);

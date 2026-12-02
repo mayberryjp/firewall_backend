@@ -1110,7 +1110,7 @@ characters. Exact supported identifiers:
 | `dhcp-client:INTERFACE` | One configured DHCP client on an up interface |
 | `dhcp-gateway-monitors` | Shared DHCP-derived monitor manager; at least one enabled DHCP-mode monitor |
 | `link-diagnostics` | Native link diagnostic collector |
-| `mqtt`, `dynamic-dns`, `discord`, `system` | Daemon-owned async manager runner; restarting an idle/disabled runner does not enable its configuration |
+| `mqtt`, `dynamic-dns`, `discord`, `drop-export`, `system` | Daemon-owned async manager runner; restarting an idle/disabled runner does not enable its configuration |
 | `netcontrold` | Entire daemon, including HTTP/SSH; supervised native host-mode systemd/watchdog deployment only |
 
 Unknown/unconfigured targets return `404`; disabled native service targets return
@@ -6915,7 +6915,9 @@ default for new installations, factory reset and omitted input. Explicit
 `false` must survive drafts, full-candidate submissions, restart and revision
 restore. Changes require `firewall.write` and `transactions.write` through the
 normal confirmed transaction workflow. Null/wrong types return `400`.
-This controls all owned input/forward drops, not individual rules or syslog.
+This controls all owned input/forward drops, not individual rules or general syslog.
+When `firewall.drop_export` is configured, setting this toggle false returns
+`422`; remove the export destination first or in the same candidate.
 Disabling stops capture, not drop verdicts or live rule accounting; retained
 history remains readable. See [deny logging](#firewall-deny-log).
 
@@ -7070,6 +7072,142 @@ host defaults and established/loopback acceptance. Interface definition rows
 retain their original saved origin; inherited host-view rendering is frontend
 work. Deny-log records remain unchanged and do not contain these labels; do not
 relabel historical packets using the current draft.
+
+#### HTTP firewall drop export
+
+Optional `config.firewall.drop_export` is absent/null when disabled, otherwise
+an object with **only** `url:string` and `token_ref:string`, both required.
+`url` is the full canonical HTTP(S) URL, max 2048 bytes, with a host and exact
+path `/v1/firewall/drops`; credentials, query and fragment are forbidden.
+IPv6 literals require `ipv6_enabled`. Explicit HTTP is allowed but transmits
+bearer credentials and drop metadata in plaintext; recommend HTTPS prominently.
+No syslog transport, headers, priorities, general logs or audit messages are sent.
+This supersedes the proposed UDP drop-syslog feature; no UDP destination was added.
+
+Create credentials with API-key-authenticated
+`POST /api/v1/services/drop-export/tokens` (`firewall.write`), no query:
+
+```json
+{"token":"synthetic-receiver-token"}
+```
+
+Returns `201 {"token_ref":"0123456789abcdef0123456789abcdef"}`. Token input is
+1..4096 ASCII characters from letters, digits and `-._~+/=`; unknown fields,
+wrong types or invalid input return `400`. Tokens are immutable owner-only
+private files under `<state>.drop-export`, never returned, stored inline in
+configuration/revisions, or logged. At most 256 tokens; unavailable storage,
+full store or non-native deployment returns `503`, active transaction/upgrade
+`409`. Keep references/private files together in backups; missing saved
+references fail startup explicitly.
+
+Stage the returned reference and URL using the normal full-configuration
+transaction (`POST /api/v1/transactions`, `transactions.write` and
+`firewall.write`, plus rights for other changes). Existing `202`, confirmation/
+rollback `200`, `400` type/shape, `403` authorization and transaction errors
+remain. Semantic URL/reference errors, unavailable references/backend or
+`drop_logging_enabled:false` with a destination return `422`. Native Linux
+**host mode** is required; simulator/lab-only managers cannot enable export.
+No raw `token` field is accepted in configuration. `GET /api/v1/state`
+(`desired.firewall`), `GET /api/v1/revisions/latest`,
+`GET /api/v1/revisions/{revision}` (`config.firewall`) and
+`GET /api/v1/firewall/rules` include the optional destination under existing
+`state.read` permissions. Removing/nulling it disables export without disabling
+local drop capture or changing firewall verdicts.
+
+The daemon sends `POST` to the configured URL with
+`Content-Type: application/json` and `Authorization: Bearer <private token>`.
+Requests contain exactly `{"schema_version":1,"events":[...]}`; `events` is
+nonempty, at most 500 entries. A synthetic event:
+
+```json
+{"event_id":"ea39c6c0-7de7-47cb-b8d7-258978501edf","timestamp":"2026-12-02T09:00:00.123000000Z","hostname":"firewall-01","interface":"lan0","action":"DROP","direction":"ingress","ip_version":4,"source":{"ip":"192.0.2.2","port":42000},"destination":{"ip":"198.51.100.9","port":443},"protocol":6,"tcp_flags":["SYN"],"packet_bytes":60,"rule_id":"generation:1/rule:2","policy_generation":1,"reason":"rule-deny"}
+```
+
+Netcontrol adaptations to the container-firewall schema:
+
+- Every event gets a random UUIDv4, stable across retries/splitting. The receiver
+  must deduplicate it: a canceled/interrupted request can already be accepted.
+- `timestamp` is UTC RFC3339 with nine fractional digits; capture currently has
+  millisecond precision, so the final six digits are zero, not measured nanos.
+- `hostname` is the actual exporting kernel hostname read for each drained batch.
+  `interface` is the observed incoming host interface, not necessarily a veth.
+  Missing names use `ifindex:N`, or `unknown` if no index exists.
+- `direction:"ingress"` means entry into Netcontrol's managed host/namespace,
+  for both input and forwarding drops; it does **not** mean container outbound.
+  There is no container-relative egress enforcement or audit mode here, so no
+  fabricated `egress` or `WOULD_DROP` events.
+- Parsed source/destination IPs, `ip_version` (4/6), numeric IP `protocol`,
+  nullable source/destination ports (0..65535) and `packet_bytes` retain capture
+  meaning. Unparseable NFLOG messages count as malformed capture, not exports.
+- TCP events include low-eight-bit flag names in FIN,SYN,RST,PSH,ACK,URG,ECE,CWR
+  order; unknown/zero flags give `[]`. Non-TCP events omit `tcp_flags`.
+- `policy_generation` is a positive, exporter-run-scoped integer incremented
+  when the chronologically observed captured `ruleset_id` changes. It is not a
+  saved configuration revision or a durable cross-restart identifier.
+  Netcontrol has no stable explicit rule IDs in this capture stream, so explicit
+  compiled matches use the specified fallback `generation:N/rule:N`; no explicit
+  index uses `default`. Recorded ruleset/index are used, not today's rule lookup.
+- Chain defaults use `reason:"default-deny"`; explicit/built-in deny rules use
+  `rule-deny`. Do not invent malformed, unsupported/fragment, state-table-full
+  or policy-unavailable events that Netcontrol does not capture.
+
+Only newly captured drops while configured enter the exporter, including
+broadcast, FIN/RST and empty ACK categories regardless of local API filters or
+Discord settings. Existing capture admission (100 records/second), malformed
+and kernel-loss limitations remain. Collection is independent of browser activity.
+No accepted packets, general logs, packet payloads or past-history replay.
+
+Delivery/lifecycle:
+
+- Only `204` acknowledges the entire batch. Response bodies are not consumed or
+  logged. `400`, `401`, `403`, other unexpected statuses (including `200` and
+  redirects) block delivery until configuration changes or the `drop-export`
+  managed runner is restarted. Surface the status; do not silently retry auth/
+  schema failures or claim success.
+- `413` halves the batch and retries unchanged events; a rejected singleton is
+  discarded with an explicit error/counter. The smaller limit remains until
+  export reconfiguration/restart.
+- `429` honors valid `Retry-After` seconds or HTTP dates; missing/invalid headers
+  use exponential backoff. Transport failures and `5xx` also retry after
+  1,2,4,...60 seconds. Successful delivery resets backoff.
+- No ambient proxy, no redirect following, normal TLS validation, 3-second
+  connect and 10-second whole-request deadlines. Network IO never blocks NFLOG.
+- Capture and delivery each have separate bounded **4096-event memory queues**.
+  Full capture queues discard newest export copies, while local history still
+  records admitted drops. The delivery worker stops draining at capacity.
+  There is no durable export spool, restart replay or exactly-once guarantee.
+- Export config changes (including token rotation/removal/rollback) clear both
+  queues rather than send old events to a new destination. In-flight requests
+  are canceled on configuration notifications/shutdown but may already have
+  reached the old receiver. Unrelated configuration notifications may interrupt
+  a request; retries retain the original UUIDs. Shutdown counts pending delivery
+  events as discarded; process termination also loses capture-pending copies.
+
+`GET /api/v1/services/drop-export/status` (`state.read`, no query/body) returns
+`200`; normal `401`/`403`, `405` wrong method, `400` query/body and `503`
+unavailable-manager semantics apply. Fields:
+`state` (`disabled`, `ready`, `backoff`, `blocked`, `rejected`,
+`capture_unavailable`, `error`, `stopped`), `process_state`,
+`retrying:boolean`, `queued:integer`, `queue_limit:4096`,
+`capture_queue_limit:4096`, `durable:false`,
+`delivered`, `failed_attempts`, `discarded`, `capture_discarded` (nonnegative
+integer counters scoped to this daemon session), `error:string|null` and
+`capture_error:string|null`. `capture_discarded` covers native queue overflow/
+config clearing; it is refreshed on drain, not a count of upstream NFLOG losses
+(see deny-log capture diagnostics). `discarded` covers delivery-queue
+reconfiguration/shutdown and rejected singletons. Restarts cannot report memory
+lost before the restart. Errors use safe status/transport text, not tokens or
+arbitrary receiver bodies. Existing process health includes `drop_export`;
+`POST /api/v1/processes/restart` accepts `target:"drop-export"` with existing
+`system.restart` permission and runner semantics.
+
+Frontend: add a dedicated **HTTP drop export** destination/token form, upload
+token without retaining it in shared drafts/storage, preserve the returned
+reference in full candidates, require enabled drop capture, show delivery/
+queue/loss status and plaintext-HTTP warning, and explain host-centric event
+mapping and best-effort memory-only delivery. Backend must precede UI rollout;
+receiver deployment/credentials/routing/TLS are operator prerequisites.
+See [required handoff 2026-12-02-01](docs/frontend-handoffs/2026-12-02.md#2026-12-02-01-http-firewall-drop-export).
 
 #### Firewall deny log
 
@@ -8426,6 +8564,8 @@ Paths below are relative to `/api/v1`.
 | GET | `/services/dhcp-relay/log` | Cursor-based `DHCPRelayLogPage`; `state.read`, no body |
 | GET | `/statistics/dhcp-relay` | Shared-worker and per-interface `DHCPRelayStatistics`; `state.read`, no body/query |
 | POST | `/services/discord/webhooks` | Private `{webhook_url}` upload -> `201 {webhook_ref}`; `discord.write` |
+| POST | `/services/drop-export/tokens` | Private `{token}` upload -> `201 {token_ref}`; `firewall.write` |
+| GET | `/services/drop-export/status` | HTTP drop-export queue/delivery/loss/error status, no secret; `state.read` |
 | GET | `/services/discord/status` | First-seen alert delivery state/counts, no secret; `state.read` |
 | POST | `/services/discord/test` | No query/body; send committed version test and clear Discord delivery failures on success; `discord.write` |
 | POST | `/sando/policies/preview` | No query/body -> `SandoPolicyPreview`; `state.read`, `sando.write`, `firewall.write`; stages only, no apply |
@@ -8864,6 +9004,7 @@ type FilterProtocol = "" | "tcp" | "udp" | "icmp" | "icmpv6";
 interface Firewall {
   rpf_mode: "disabled" | "loose" | "strict"; // Default disabled; null is invalid.
   drop_logging_enabled: boolean; // Omitted input defaults to true; null is invalid.
+  drop_export?: { url: string; token_ref: string } | null; // Requires enabled capture.
   allow_all_icmp: boolean; // Omitted input defaults to true; null is invalid.
   policy: "accept" | "drop";
   rules: Array<RuleSource & {

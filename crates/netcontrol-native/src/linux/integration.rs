@@ -181,6 +181,53 @@ fn drop_logging_native_apply_rollback_and_restart() -> Result<()> {
 
 #[test]
 #[ignore = "requires NETCONTROL_INTEGRATION=1, Linux namespaces/net_admin and nftables"]
+fn drop_export_native_apply_rollback_restart_and_disable() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let base = Config::empty();
+    let mut exported = base.clone();
+    let export = netcontrol_core::DropExportConfig {
+        url: "http://192.0.2.2/v1/firewall/drops".into(),
+        token_ref: "a".repeat(32),
+    };
+    exported.firewall.drop_export = Some(export.clone());
+    let mut native = Native::open(fixture.options())?;
+    native.repair(&base)?;
+    native.apply(&base, &exported)?;
+    let wait = |native: &mut Native| -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while native.deny_log(&netcontrol_core::DenyLogQuery::parse("")?)?["capture"]["status"]
+            == "starting"
+        {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "capture startup timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ensure!(
+            native.take_drop_exports(&export, 500)?.records.is_empty(),
+            "unexpected export history replay"
+        );
+        Ok(())
+    };
+    wait(&mut native)?;
+    native.apply(&exported, &base)?;
+    ensure!(
+        native.take_drop_exports(&export, 500).is_err(),
+        "rollback retained exporter"
+    );
+    native.apply(&base, &exported)?;
+    drop(native);
+    let mut native = Native::open(fixture.options())?;
+    native.repair(&exported)?;
+    wait(&mut native)?;
+    native.verify(&exported.operational_value()?)?;
+    native.apply(&exported, &base)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires NETCONTROL_INTEGRATION=1, Linux namespaces/net_admin and nftables"]
 fn native_dhcp_relay_generated_input_permits_packets_restart_disable_and_rollback() -> Result<()> {
     use futures_util::TryStreamExt;
     use std::{

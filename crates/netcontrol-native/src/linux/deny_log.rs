@@ -4,7 +4,7 @@ use netcontrol_core::{DenyLogQuery, DenyRecord, DenyTrafficTag};
 use netlink_packet_route::address::{AddressAttribute, AddressMessage};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs::File,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -34,6 +34,10 @@ struct State {
     overflow_events: u64,
     sequence_gaps: u64,
     broadcasts: BTreeSet<Ipv4Addr>,
+    export_config: Option<netcontrol_core::DropExportConfig>,
+    exports: VecDeque<DenyRecord>,
+    export_discarded: u64,
+    export_generation: u64,
 }
 
 pub(super) struct Monitor {
@@ -66,6 +70,10 @@ impl Monitor {
             overflow_events: 0,
             sequence_gaps: 0,
             broadcasts: BTreeSet::new(),
+            export_config: None,
+            exports: VecDeque::new(),
+            export_discarded: 0,
+            export_generation: 0,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         Ok(Self {
@@ -85,6 +93,7 @@ impl Monitor {
                 .status = "disabled";
             return Ok(());
         }
+
         if let Some(thread) = &self.thread {
             ensure!(
                 !thread.is_finished(),
@@ -153,6 +162,54 @@ impl Monitor {
                 anyhow::bail!("start firewall deny logger: {result:?}");
             }
         }
+    }
+
+    pub fn configure_export(
+        &self,
+        config: Option<netcontrol_core::DropExportConfig>,
+    ) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("deny-log state poisoned"))?;
+        if state.export_config != config {
+            state.export_generation = state
+                .export_generation
+                .checked_add(1)
+                .context("drop export configuration generations exhausted")?;
+            state.export_discarded = state
+                .export_discarded
+                .saturating_add(state.exports.len() as u64);
+            state.exports.clear();
+            state.export_config = config;
+        }
+        Ok(())
+    }
+
+    pub fn take_exports(
+        &self,
+        config: &netcontrol_core::DropExportConfig,
+        limit: usize,
+    ) -> Result<netcontrol_core::DropExportBatch> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("deny-log state poisoned"))?;
+        ensure!(
+            state.export_config.as_ref() == Some(config),
+            "drop export capture configuration changed"
+        );
+        ensure!(
+            state.status == "capturing",
+            "firewall deny capture is unavailable"
+        );
+        ensure!(limit <= 500, "drop export drain limit exceeds 500");
+        let count = state.exports.len().min(limit);
+        Ok(netcontrol_core::DropExportBatch {
+            generation: state.export_generation,
+            records: state.exports.drain(..count).collect(),
+            discarded_records: state.export_discarded,
+        })
     }
 
     pub fn snapshot(&self, query: &DenyLogQuery) -> Result<Value> {
@@ -548,6 +605,13 @@ fn collect(
                     && !record.tags.contains(&DenyTrafficTag::Ipv4Broadcast)
                 {
                     record.tags.push(DenyTrafficTag::Ipv4Broadcast);
+                }
+                if state.export_config.is_some() {
+                    if state.exports.len() < netcontrol_core::DROP_EXPORT_QUEUE_LIMIT {
+                        state.exports.push_back(record.clone());
+                    } else {
+                        state.export_discarded = state.export_discarded.saturating_add(1);
+                    }
                 }
                 pending.push(record);
             }
@@ -1019,6 +1083,10 @@ mod tests {
                 overflow_events: 0,
                 sequence_gaps: 0,
                 broadcasts: ["198.51.100.2".parse()?].into(),
+                export_config: None,
+                exports: VecDeque::new(),
+                export_discarded: 0,
+                export_generation: 0,
             };
             let mut pending = Vec::new();
             let mut previous = Some(u32::MAX);
@@ -1030,6 +1098,7 @@ mod tests {
                     &mut previous,
                 );
             }
+
             ensure!(
                 pending.len() == 100 && state.discarded == 10 && state.sequence_gaps == 0,
                 "rate bound or sequence wrap"
@@ -1064,6 +1133,63 @@ mod tests {
         })();
         std::fs::remove_dir_all(&root)?;
         result
+    }
+
+    #[test]
+    fn drop_export_queue_bounds_all_categories_and_reconfiguration() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let monitor = Monitor::new(
+            Arc::new(File::open("/proc/self/ns/net")?),
+            directory.path().join("history"),
+        )?;
+        let config = netcontrol_core::DropExportConfig {
+            url: "http://127.0.0.1/v1/firewall/drops".into(),
+            token_ref: "a".repeat(32),
+        };
+        monitor.configure_export(Some(config.clone()))?;
+        {
+            let mut state = monitor.state.lock().unwrap();
+            state.status = "capturing";
+            let mut previous = None;
+            let mut pending = Vec::new();
+            for sequence in 0..4100 {
+                if sequence % 100 == 0 {
+                    pending.clear();
+                }
+                collect(
+                    &payload(&tcp(0x11, 0), sequence),
+                    &mut state,
+                    &mut pending,
+                    &mut previous,
+                );
+            }
+            assert_eq!(state.exports.len(), 4096);
+            assert_eq!(state.export_discarded, 4);
+            assert!(
+                state
+                    .exports
+                    .front()
+                    .unwrap()
+                    .tags
+                    .contains(&DenyTrafficTag::TcpFinish)
+            );
+        }
+        monitor.configure_export(Some(config.clone()))?;
+        let batch = monitor.take_exports(&config, 500)?;
+        let generation = batch.generation;
+        assert_eq!(batch.records.len(), 500);
+        assert_eq!(batch.discarded_records, 4);
+        let mut changed = config.clone();
+        changed.url = "http://127.0.0.2/v1/firewall/drops".into();
+        monitor.configure_export(Some(changed.clone()))?;
+        assert!(monitor.take_exports(&config, 500).is_err());
+        let batch = monitor.take_exports(&changed, 500)?;
+        assert!(batch.generation > generation);
+        assert!(batch.records.is_empty());
+        assert_eq!(batch.discarded_records, 3600);
+        monitor.configure_export(None)?;
+        assert!(monitor.take_exports(&changed, 500).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1214,6 +1340,11 @@ mod tests {
         ));
         let result = (|| -> Result<()> {
             let mut monitor = Monitor::new(router.clone(), root.clone())?;
+            let export = netcontrol_core::DropExportConfig {
+                url: "http://192.0.2.2/v1/firewall/drops".into(),
+                token_ref: "a".repeat(32),
+            };
+            monitor.configure_export(Some(export.clone()))?;
             monitor.configure(true)?;
             let receiver4 = session(router.clone(), |_, _| {
                 Ok(UdpSocket::bind("192.0.2.1:8080")?)
@@ -1249,6 +1380,10 @@ mod tests {
                 monitor.snapshot(&query)?["records"] == json!([]),
                 "accepted packets logged as denied"
             );
+            ensure!(
+                monitor.take_exports(&export, 500)?.records.is_empty(),
+                "accepted packets exported as drops"
+            );
             let mut drop = base.clone();
             drop["policy"] = json!("drop");
             drop["input"]["policy"] = json!("drop");
@@ -1276,6 +1411,19 @@ mod tests {
                 }
             };
             let history = wait(&monitor, 3)?;
+            let exported = monitor.take_exports(&export, 500)?;
+            ensure!(
+                exported.records.len() == 3,
+                "captured drops missing from export queue"
+            );
+            ensure!(
+                exported.records.iter().any(|r| r.source.is_ipv6()),
+                "IPv6 drop absent from export"
+            );
+            ensure!(
+                exported.records.iter().any(|r| r.chain == "forward"),
+                "forward drop absent from export"
+            );
             let records = history["records"].as_array().unwrap();
             ensure!(
                 records.iter().any(|r| r["chain"] == "input"
