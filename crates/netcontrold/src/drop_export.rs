@@ -2,18 +2,93 @@ use crate::private_store::{identifier, private_file, read_private, valid_id, wri
 use anyhow::{Context, Result, ensure};
 use netcontrol_core::{DROP_EXPORT_QUEUE_LIMIT, DenyRecord, DropExportConfig, Engine};
 use rand::RngCore;
-use reqwest::{Client, header::HeaderValue};
+use reqwest::{
+    Client,
+    dns::{Addrs, Name, Resolve, Resolving},
+    header::HeaderValue,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, VecDeque},
     fs::{self, File},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{sync::watch, time::Instant};
 use zeroize::Zeroizing;
+
+const DNS_CACHE_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
+struct SystemResolver;
+
+impl Resolve for SystemResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            Ok(Box::new(addresses.collect::<Vec<_>>().into_iter()) as Addrs)
+        })
+    }
+}
+
+struct DnsEntry {
+    host: String,
+    expires: Instant,
+    addresses: std::result::Result<Vec<SocketAddr>, String>,
+}
+
+struct CollectorResolver {
+    upstream: Arc<dyn Resolve>,
+    entry: Arc<tokio::sync::Mutex<Option<DnsEntry>>>,
+}
+
+impl CollectorResolver {
+    fn new(upstream: Arc<dyn Resolve>) -> Self {
+        Self {
+            upstream,
+            entry: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+}
+
+impl Resolve for CollectorResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let upstream = self.upstream.clone();
+        let entry = self.entry.clone();
+        Box::pin(async move {
+            // Serialize refreshes, including failed lookups, independently of HTTP connections.
+            let mut entry = entry.lock().await;
+            if !entry
+                .as_ref()
+                .is_some_and(|entry| entry.host == name.as_str() && Instant::now() < entry.expires)
+            {
+                let host = name.as_str().to_owned();
+                let addresses = match upstream.resolve(name).await {
+                    Ok(addresses) => {
+                        let addresses: Vec<_> = addresses.collect();
+                        if addresses.is_empty() {
+                            Err("drop export destination DNS returned no addresses".to_owned())
+                        } else {
+                            Ok(addresses)
+                        }
+                    }
+                    Err(_) => Err("drop export destination DNS lookup failed".to_owned()),
+                };
+                *entry = Some(DnsEntry {
+                    host,
+                    expires: Instant::now() + DNS_CACHE_LIFETIME,
+                    addresses,
+                });
+            }
+            match &entry.as_ref().expect("DNS entry populated").addresses {
+                Ok(addresses) => Ok(Box::new(addresses.clone().into_iter()) as Addrs),
+                Err(error) => Err(std::io::Error::other(error.clone()).into()),
+            }
+        })
+    }
+}
 
 struct Tokens {
     root: PathBuf,
@@ -202,6 +277,7 @@ impl Manager {
     async fn worker(&self, mut stop: watch::Receiver<bool>) -> Result<()> {
         let client = Client::builder()
             .no_proxy()
+            .dns_resolver(Arc::new(CollectorResolver::new(Arc::new(SystemResolver))))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(10))
@@ -537,6 +613,84 @@ async fn deliver(
 mod tests {
     use super::*;
     use netcontrol_core::{Backend, Config, DropExportBatch, Simulator};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ScriptedResolver {
+        calls: AtomicUsize,
+        answers: Mutex<VecDeque<std::io::Result<Vec<SocketAddr>>>>,
+    }
+
+    impl ScriptedResolver {
+        fn new(answers: Vec<std::io::Result<Vec<SocketAddr>>>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                answers: Mutex::new(answers.into()),
+            })
+        }
+    }
+
+    impl Resolve for ScriptedResolver {
+        fn resolve(&self, _: Name) -> Resolving {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let answer = self.answers.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(Box::new(answer?.into_iter()) as Addrs)
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drop_export_dns_caches_address_sets_and_errors_for_one_hour() {
+        let dual_stack = vec![
+            "192.0.2.1:0".parse().unwrap(),
+            "[2001:db8::1]:0".parse().unwrap(),
+        ];
+        let updated = vec!["192.0.2.2:0".parse().unwrap()];
+        let upstream = ScriptedResolver::new(vec![
+            Ok(dual_stack.clone()),
+            Err(std::io::Error::other("synthetic DNS failure")),
+            Ok(Vec::new()),
+            Ok(updated.clone()),
+            Ok(updated.clone()),
+        ]);
+        let resolver = Arc::new(CollectorResolver::new(upstream.clone()));
+        for expected in [Some(dual_stack), None, None, Some(updated.clone())] {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..32 {
+                let resolver = resolver.clone();
+                tasks.spawn(async move {
+                    resolver
+                        .resolve("collector.example".parse().unwrap())
+                        .await
+                        .map(|addresses| addresses.collect::<Vec<_>>())
+                });
+            }
+            while let Some(answer) = tasks.join_next().await {
+                let answer = answer.unwrap();
+                match &expected {
+                    Some(expected) => assert_eq!(&answer.unwrap(), expected),
+                    None => assert!(answer.is_err()),
+                }
+            }
+            let calls = upstream.calls.load(Ordering::SeqCst);
+            if calls == 4 {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(3600) - Duration::from_millis(1)).await;
+            let _ = resolver.resolve("collector.example".parse().unwrap()).await;
+            assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 4);
+        let addresses = resolver
+            .resolve("other-collector.example".parse().unwrap())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(addresses, updated);
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 5);
+    }
 
     fn record() -> DenyRecord {
         serde_json::from_value(json!({
@@ -717,6 +871,45 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (url, received, server)
+    }
+
+    #[tokio::test]
+    async fn drop_export_dns_is_bounded_when_every_batch_needs_a_new_connection() {
+        let (url, mut requests, server) = receiver(vec![]).await;
+        let mut url = reqwest::Url::parse(&url).unwrap();
+        url.set_host(Some("collector.example")).unwrap();
+        let host = format!("collector.example:{}", url.port().unwrap());
+        let upstream = ScriptedResolver::new(vec![Ok(vec!["127.0.0.1:0".parse().unwrap()])]);
+        let client = Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(CollectorResolver::new(upstream.clone())))
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let config = DropExportConfig {
+            url: url.into(),
+            token_ref: "a".repeat(32),
+        };
+        for _ in 0..64 {
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                deliver(
+                    &client,
+                    &config,
+                    HeaderValue::from_static("Bearer synthetic-token"),
+                    &json!({"schema_version":1,"events":[]}),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(outcome, Outcome::Accepted));
+            let (headers, _) = requests.recv().await.unwrap();
+            assert_eq!(headers["host"], host);
+        }
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

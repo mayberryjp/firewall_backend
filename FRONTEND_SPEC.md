@@ -7172,6 +7172,18 @@ Delivery/lifecycle:
   1,2,4,...60 seconds. Successful delivery resets backoff.
 - No ambient proxy, no redirect following, normal TLS validation, 3-second
   connect and 10-second whole-request deadlines. Network IO never blocks NFLOG.
+- Collector hostname resolution caches the entire system-resolver address set
+  for 60 minutes, including IPv4-only results when no AAAA address exists.
+  Failed/empty lookups are also cached for 60 minutes and remain explicit
+  transport failures, never successful delivery. Concurrent connection attempts
+  share one lookup; short-lived HTTP connections do not trigger per-batch
+  A/AAAA queries. Refresh occurs on the next DNS resolution after expiry, not
+  on a background poll. This fixed application lifetime overrides DNS TTLs.
+  Dual-stack support, URL hostname/Host header,
+  TLS certificate verification and retry/batch semantics are unchanged.
+  DNS changes and DNS-failure recovery can wait up to 60 minutes plus delivery
+  retry; restarting the exporter clears its in-memory DNS cache. Literal-IP
+  destinations do not need DNS. No client/schema changes are needed.
 - Capture and delivery each have separate bounded **4096-event memory queues**.
   Full capture queues discard newest export copies, while local history still
   records admitted drops. The delivery worker stops draining at capacity.

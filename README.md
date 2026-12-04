@@ -483,6 +483,13 @@ All captured categories are exported, including broadcasts and TCP closures,
 subject to the existing capture rate/loss bounds. Delivery uses bounded memory
 queues, not a durable spool or history replay; outages, overflow, destination
 changes and restart can lose events. The receiver must deduplicate UUIDs.
+Collector hostname lookups are cached for 60 minutes, including failed/empty
+answers, independently of HTTP connection reuse. Reconnecting for each batch
+does not repeat A/AAAA lookups; a new connection after expiry refreshes the
+address set. Dual-stack resolution is preserved, not replaced by an IPv4-only
+workaround. This fixed lifetime overrides DNS TTLs. DNS changes/failure recovery
+can wait up to 60 minutes plus delivery retry; restarting the exporter clears
+its in-memory DNS cache.
 Inspect `GET /api/v1/services/drop-export/status` (`state.read`) for delivery,
 queue and loss/error indicators. Prefer HTTPS: HTTP exposes bearer credentials
 and drop metadata in plaintext. Back up the owner-only `<state>.drop-export`

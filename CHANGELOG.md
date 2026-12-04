@@ -73,6 +73,13 @@
 
 ### Fixed
 
+- Bound HTTP firewall-drop collector DNS resolution independently of connection
+  churn: cache complete address sets and failed/empty lookups for 60 minutes,
+  coalesce concurrent refreshes and retain dual-stack/TLS/retry behavior.
+  Prevent repeated A/AAAA lookups for every short-lived upload connection.
+  Existing-contract operational fix; no API/schema or frontend changes; next
+  automatic calendar version.
+
 - Close service observability gaps: persist Dynamic DNS attempt/result/failure/
   cancellation diagnostics in the existing Netcontrol log and local journal;
   distinguish safe transport and recognized Azure authentication/provider codes.
