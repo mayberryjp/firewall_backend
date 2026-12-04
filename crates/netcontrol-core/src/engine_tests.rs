@@ -452,8 +452,249 @@ fn request(e: &mut Engine, method: &str, path: &str, body: Value) -> Reply {
         "",
         "operator",
         &all(),
-        &serde_json::to_vec(&body).unwrap(),
+        &if method == "GET" && body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        },
     )
+}
+#[test]
+fn transaction_summary_pages_stay_small_with_large_snapshots_and_stable_cursors() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let submitted = submit(&mut engine, config());
+    let id = submitted.body["id"].as_str().unwrap();
+    assert_eq!(confirm(&mut engine, id).status, 200);
+    let mut template = engine.state.transactions[id].clone();
+    let mut large = config();
+    large.firewall.rules = (0..256)
+        .map(|_| {
+            serde_json::from_value(json!({
+                "action":"accept", "metadata":{"description":"x".repeat(2048)}
+            }))
+            .unwrap()
+        })
+        .collect();
+    large.validate().unwrap();
+    template.previous = large.clone();
+    template.candidate = large;
+    template.description = "Camera ".to_owned() + &"x".repeat(1017);
+    engine.state.transactions.clear();
+    for index in 0..24 {
+        let mut transaction = template.clone();
+        transaction.id = format!("{index:032x}");
+        engine
+            .state
+            .transactions
+            .insert(transaction.id.clone(), transaction);
+    }
+    let archive_size = serde_json::to_vec(&engine.state.transactions)
+        .unwrap()
+        .len();
+    assert!(archive_size > 19 * 1024 * 1024, "{archive_size}");
+    let first = request(&mut engine, "GET", "/api/v1/transactions", Value::Null);
+    assert_eq!(first.status, 200);
+    let page_size = serde_json::to_vec(&first.body).unwrap().len();
+    assert!(page_size < 48 * 1024, "{page_size}");
+    assert_eq!(first.body["transactions"].as_array().unwrap().len(), 20);
+    assert_eq!(first.body["transactions"][0]["id"], format!("{:032x}", 23));
+    for summary in first.body["transactions"].as_array().unwrap() {
+        assert!(summary.get("candidate").is_none());
+        assert!(summary.get("previous").is_none());
+        assert!(summary.get("error").is_none());
+        assert!(summary["has_error"].is_boolean());
+    }
+    let cursor = first.body["next_cursor"].as_str().unwrap();
+    let mut newer = template;
+    newer.id = format!("{:032x}", 24);
+    engine.state.transactions.insert(newer.id.clone(), newer);
+    let second = engine.request(
+        "GET",
+        "/api/v1/transactions",
+        &format!("cursor={cursor}"),
+        "reader",
+        &all(),
+        &[],
+    );
+    assert_eq!(second.status, 200);
+    let rows = second.body["transactions"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["id"], format!("{:032x}", 3));
+    assert!(second.body["next_cursor"].is_null());
+    let filtered = engine.request(
+        "GET",
+        "/api/v1/transactions",
+        "q=cAmErA&status=committed&limit=1",
+        "reader",
+        &all(),
+        &[],
+    );
+    assert_eq!(filtered.status, 200);
+    assert_eq!(filtered.body["transactions"].as_array().unwrap().len(), 1);
+    let empty = engine.request(
+        "GET",
+        "/api/v1/transactions",
+        "q=not-present",
+        "reader",
+        &all(),
+        &[],
+    );
+    assert_eq!(empty.body, json!({"transactions":[],"next_cursor":null}));
+    let detail = request(
+        &mut engine,
+        "GET",
+        &format!("/api/v1/transactions/{:032x}", 0),
+        Value::Null,
+    );
+    assert_eq!(detail.status, 200);
+    assert_eq!(
+        detail.body["candidate"]["firewall"]["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        256
+    );
+    eprintln!("transaction archive {archive_size} bytes; 20-row summary {page_size} bytes");
+}
+
+#[test]
+fn transaction_summary_polling_preserves_recovery_and_terminal_outcomes() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let initial_generation = engine.transaction_read_generation();
+    let submitted = submit(&mut engine, config());
+    let id = submitted.body["id"].as_str().unwrap().to_owned();
+    assert_ne!(initial_generation, engine.transaction_read_generation());
+    let generation = engine.transaction_read_generation();
+    for status in [
+        "applying",
+        "applying_local",
+        "rolling_back",
+        "recovery_failed",
+        "pending_confirmation",
+    ] {
+        let transaction = engine.state.transactions.get_mut(&id).unwrap();
+        transaction.status = status.into();
+        transaction.error = if status == "recovery_failed" {
+            "rollback unavailable".into()
+        } else {
+            String::new()
+        };
+        let active = request(
+            &mut engine,
+            "GET",
+            "/api/v1/transactions/active",
+            Value::Null,
+        );
+        assert_eq!(active.status, 200);
+        assert_eq!(active.body["transactions"][0]["status"], status);
+        assert_eq!(
+            active.body["transactions"][0]["has_error"],
+            status == "recovery_failed"
+        );
+        assert!(active.body["transactions"][0].get("candidate").is_none());
+        let known = request(
+            &mut engine,
+            "GET",
+            &format!("/api/v1/transactions/{id}/status"),
+            Value::Null,
+        );
+        assert_eq!(known.status, 200);
+        assert_eq!(known.body, active.body["transactions"][0]);
+    }
+    assert_eq!(generation, engine.transaction_read_generation());
+    assert_eq!(confirm(&mut engine, &id).status, 200);
+    assert_ne!(generation, engine.transaction_read_generation());
+    let active = request(
+        &mut engine,
+        "GET",
+        "/api/v1/transactions/active",
+        Value::Null,
+    );
+    assert_eq!(active.body["transactions"], json!([]));
+    let known = request(
+        &mut engine,
+        "GET",
+        &format!("/api/v1/transactions/{id}/status"),
+        Value::Null,
+    );
+    assert_eq!(known.body["status"], "committed");
+    assert!(known.body["committed_revision"].is_string());
+    let generation = engine.transaction_read_generation();
+    drop(engine);
+    let engine = fixture.engine();
+    assert_ne!(generation, engine.transaction_read_generation());
+}
+
+#[test]
+fn transaction_summary_reads_reject_invalid_queries_bodies_and_permissions() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    for query in [
+        "limit=0",
+        "limit=101",
+        "limit=bad",
+        "limit=1&limit=2",
+        "cursor=bad",
+        "q=",
+        "q=%00",
+        "q=%",
+        "status=failed",
+        "view=summary",
+        "unused=1",
+    ] {
+        assert_eq!(
+            engine
+                .request("GET", "/api/v1/transactions", query, "reader", &all(), &[])
+                .status,
+            400,
+            "{query}"
+        );
+    }
+    for path in [
+        "/api/v1/transactions",
+        "/api/v1/transactions/active",
+        "/api/v1/transactions/unknown/status",
+    ] {
+        assert_eq!(engine.request("GET", path, "", "", &all(), &[]).status, 401);
+        assert_eq!(
+            engine.request("GET", path, "", "reader", &[], &[]).status,
+            403
+        );
+        assert_eq!(
+            engine
+                .request("GET", path, "", "reader", &all(), b"{}")
+                .status,
+            400
+        );
+    }
+    assert_eq!(
+        engine
+            .request(
+                "GET",
+                "/api/v1/transactions/active",
+                "limit=1",
+                "reader",
+                &all(),
+                &[]
+            )
+            .status,
+        400
+    );
+    assert_eq!(
+        engine
+            .request(
+                "GET",
+                "/api/v1/transactions/unknown/status",
+                "",
+                "reader",
+                &all(),
+                &[]
+            )
+            .status,
+        404
+    );
 }
 fn submit(e: &mut Engine, c: Config) -> Reply {
     request(
@@ -6699,6 +6940,56 @@ fn traffic_history_routes_reach_backend_and_preserve_canonical_history() {
             Some(&(path.to_owned(), String::new()))
         );
     }
+}
+
+#[test]
+fn traffic_reporting_is_authorized_validated_and_explicitly_unavailable() {
+    let fixture = Fixture::new();
+    let (mut engine, backend) = faulty(&fixture);
+    let path = "/api/v1/statistics/vnstat/reporting";
+    let expected = json!({"scope":"host","last_report_date":null,"last_report_error":null,
+        "sent_datagrams":"9007199254740993","failed_datagrams":"0"});
+    backend.lock().unwrap().traffic_response = Some(expected.clone());
+    assert_eq!(
+        request(&mut engine, "GET", path, Value::Null).body,
+        expected
+    );
+    assert_eq!(
+        engine.request("GET", path, "", "reader", &[], &[]).status,
+        403
+    );
+    assert_eq!(
+        engine
+            .request("GET", path, "limit=1", "reader", &all(), &[])
+            .status,
+        400
+    );
+    assert_eq!(
+        engine
+            .request("GET", path, "", "reader", &all(), b"{}")
+            .status,
+        400
+    );
+    assert_eq!(request(&mut engine, "POST", path, Value::Null).status, 405);
+    backend.lock().unwrap().traffic_error = Some("traffic worker unavailable".into());
+    assert_eq!(request(&mut engine, "GET", path, Value::Null).status, 503);
+    let simulator_fixture = Fixture::new();
+    let mut simulator = simulator_fixture.engine();
+    assert_eq!(
+        request(&mut simulator, "GET", path, Value::Null).status,
+        503
+    );
+    let mut enabled = Config::empty();
+    enabled.vnstat.enabled = true;
+    assert_eq!(submit(&mut simulator, enabled).status, 202);
+    let unavailable = request(&mut simulator, "GET", path, Value::Null);
+    assert_eq!(unavailable.status, 503);
+    assert!(
+        unavailable.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("simulator does not collect")
+    );
 }
 
 #[test]

@@ -19,6 +19,25 @@ pub fn service_response(path: &str, mut value: Value, scope: &str) -> Result<Val
                 "invalid native traffic history response"
             );
         }
+        "/api/v1/statistics/vnstat/reporting" => {
+            ensure!(
+                value["scope"] == "host"
+                    && value["sent_datagrams"]
+                        .as_str()
+                        .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n.to_string() == v))
+                    && value["failed_datagrams"]
+                        .as_str()
+                        .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n.to_string() == v))
+                    && value
+                        .get("last_report_date")
+                        .is_some_and(|v| v.is_null() || v.is_string())
+                    && value
+                        .get("last_report_error")
+                        .is_some_and(|v| v.is_null() || v.is_string())
+                    && value.as_object().is_some_and(|v| v.len() == 5),
+                "invalid native traffic reporting response"
+            );
+        }
         "/api/v1/statistics/gateways" => {
             let gateways = value
                 .as_object_mut()
@@ -111,6 +130,30 @@ fn canonical_counter(group: &str, name: &str, value: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reporting_preserves_exact_projection_and_rejects_bad_counters() {
+        let path = "/api/v1/statistics/vnstat/reporting";
+        let reporting = json!({"scope":"host","last_report_date":null,"last_report_error":null,
+            "sent_datagrams":"18446744073709551615","failed_datagrams":"9007199254740993"});
+        assert_eq!(
+            service_response(path, reporting.clone(), "namespace").unwrap(),
+            reporting
+        );
+        for bad in [
+            json!(9007199254740993_u64),
+            json!("01"),
+            json!("-1"),
+            json!("18446744073709551616"),
+        ] {
+            let mut value = reporting.clone();
+            value["sent_datagrams"] = bad;
+            assert!(service_response(path, value, "namespace").is_err());
+        }
+        let mut history = reporting;
+        history["history"] = json!([]);
+        assert!(service_response(path, history, "namespace").is_err());
+    }
+
     #[test]
     fn traffic_history_preserves_schema_scopes_and_exact_counter_strings() {
         let services = json!({

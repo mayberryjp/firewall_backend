@@ -68,6 +68,19 @@ pub struct Transaction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_from_revision: Option<Version>,
 }
+impl Transaction {
+    fn summary(&self) -> Value {
+        json!({
+            "id":self.id, "actor":self.actor, "status":self.status,
+            "base_revision":self.base_revision, "committed_revision":self.committed_revision,
+            "confirmation_deadline":self.confirmation_deadline,
+            "description":self.description, "submitted_at":self.submitted_at,
+            "committed_at":self.committed_at, "committed_by":self.committed_by,
+            "restored_from_revision":self.restored_from_revision,
+            "has_error":!self.error.is_empty()
+        })
+    }
+}
 enum ApplyMode {
     Confirmed,
     FactoryReset,
@@ -397,6 +410,7 @@ pub struct Engine {
     confirmation_timer: Option<Instant>,
     configuration_changes: tokio::sync::watch::Sender<()>,
     notified_busy: bool,
+    transaction_read_generation: u128,
     #[cfg(test)]
     now: Option<DateTime<Utc>>,
 }
@@ -512,6 +526,7 @@ impl Engine {
             confirmation_timer,
             configuration_changes: tokio::sync::watch::Sender::new(()),
             notified_busy: false,
+            transaction_read_generation: rand::random(),
             #[cfg(test)]
             now: None,
         };
@@ -577,6 +592,7 @@ impl Engine {
             .unwrap_or_else(|| self.state.desired.clone())
     }
     fn persist(&mut self, next: State) -> Result<()> {
+        self.transaction_read_generation = self.transaction_read_generation.wrapping_add(1);
         validate_state(&next).context("refuse invalid journal update")?;
         if let Err(e) = self.store.save(&next) {
             if e.is::<crate::store::DurabilityError>() {
@@ -593,6 +609,10 @@ impl Engine {
     }
     pub fn subscribe_configuration(&self) -> tokio::sync::watch::Receiver<()> {
         self.configuration_changes.subscribe()
+    }
+
+    pub fn transaction_read_generation(&self) -> u128 {
+        self.transaction_read_generation
     }
 
     fn notify_configuration_change(&mut self) {
@@ -1235,6 +1255,13 @@ impl Engine {
         }
         if method == "GET" {
             require(permissions, "state.read")?;
+            if (path == "/api/v1/transactions"
+                || path.starts_with("/api/v1/transactions/")
+                || path == "/api/v1/statistics/vnstat/reporting")
+                && !body.is_empty()
+            {
+                return Err(ApiError::new(400, "this read accepts no request body"));
+            }
             if matches!(
                 path,
                 "/api/v1/statistics/firewall"
@@ -1276,6 +1303,11 @@ impl Engine {
         }
         if path == "/api/v1/statistics" || path.starts_with("/api/v1/statistics/") {
             return Err(ApiError::new(405, "statistics endpoints are read-only"));
+        }
+        if path == "/api/v1/transactions/active"
+            || (path.starts_with("/api/v1/transactions/") && path.ends_with("/status"))
+        {
+            return Err(ApiError::new(405, "transaction summaries are read-only"));
         }
         require(permissions, "transactions.write")?;
         if path == "/api/v1/transactions" {
@@ -2282,6 +2314,51 @@ impl Engine {
         }
         Ok(v)
     }
+    fn transaction_page(&self, query: &str) -> ApiResult<Value> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let query = transaction_query(query)?;
+        let mut transactions: Vec<_> = self
+            .state
+            .transactions
+            .values()
+            .filter(|t| {
+                query
+                    .status
+                    .as_ref()
+                    .is_none_or(|status| status == &t.status)
+                    && query.search.as_ref().is_none_or(|search| {
+                        [&t.id, &t.actor, &t.description, &t.committed_by]
+                            .into_iter()
+                            .any(|field| field.to_lowercase().contains(search))
+                            || t.base_revision.to_string().contains(search)
+                            || t.committed_revision
+                                .is_some_and(|revision| revision.to_string().contains(search))
+                    })
+                    && query.before.as_ref().is_none_or(|(time, id)| {
+                        (t.submitted_at, t.id.as_str()) < (*time, id.as_str())
+                    })
+            })
+            .collect();
+        transactions.sort_unstable_by(|a, b| {
+            b.submitted_at
+                .cmp(&a.submitted_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let next_cursor =
+            if transactions.len() > query.limit {
+                let last = transactions[query.limit - 1];
+                Some(URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&(last.submitted_at, &last.id)).map_err(service_error)?,
+                ))
+            } else {
+                None
+            };
+        Ok(json!({
+            "transactions":transactions.into_iter().take(query.limit).map(Transaction::summary).collect::<Vec<_>>(),
+            "next_cursor":next_cursor
+        }))
+    }
+
     fn get(&mut self, path: &str, query: &str) -> ApiResult<Value> {
         if path == "/api/v1/interfaces/discovered" {
             if !query.is_empty() {
@@ -2296,15 +2373,38 @@ impl Engine {
                 .map_err(|e| service_error(format!("interface discovery failed: {e}")));
         }
         if path == "/api/v1/transactions" {
-            return value(&self.state.transactions);
+            return self.transaction_page(query);
+        }
+        if path == "/api/v1/transactions/active" {
+            if !query.is_empty() {
+                return Err(ApiError::new(400, "active transactions accept no query"));
+            }
+            return Ok(
+                json!({"transactions":self.active().map(Transaction::summary).into_iter().collect::<Vec<_>>()}),
+            );
         }
         if let Some(id) = path.strip_prefix("/api/v1/transactions/") {
+            if !query.is_empty() {
+                return Err(ApiError::new(
+                    400,
+                    "transaction detail/status accepts no query",
+                ));
+            }
+            let (id, summary) = id
+                .strip_suffix("/status")
+                .map_or((id, false), |id| (id, true));
             return self
                 .state
                 .transactions
                 .get(id)
                 .ok_or_else(|| ApiError::new(404, "transaction not found"))
-                .and_then(value);
+                .and_then(|transaction| {
+                    if summary {
+                        Ok(transaction.summary())
+                    } else {
+                        value(transaction)
+                    }
+                });
         }
         if path == "/api/v1/revisions" {
             let (limit, before) = revision_query(query)?;
@@ -2629,6 +2729,106 @@ impl Engine {
 fn parse_revision(s: &str) -> ApiResult<Version> {
     s.parse().map_err(|error| ApiError::new(400, error))
 }
+struct TransactionQuery {
+    limit: usize,
+    before: Option<(DateTime<Utc>, String)>,
+    status: Option<String>,
+    search: Option<String>,
+}
+
+fn transaction_query(query: &str) -> ApiResult<TransactionQuery> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let mut result = TransactionQuery {
+        limit: 20,
+        before: None,
+        status: None,
+        search: None,
+    };
+    let mut seen = BTreeSet::new();
+    if query.len() > 2048 {
+        return Err(ApiError::new(400, "transaction query exceeds 2048 bytes"));
+    }
+    if !query.is_empty() {
+        for part in query.split('&') {
+            let (key, value) = part
+                .split_once('=')
+                .ok_or_else(|| ApiError::new(400, "invalid transaction query"))?;
+            let key = form_decode(key)?;
+            let value = form_decode(value)?;
+            if value.is_empty() || !seen.insert(key.clone()) {
+                return Err(ApiError::new(
+                    400,
+                    "transaction parameters require one nonempty value",
+                ));
+            }
+            match key.as_str() {
+                "limit" => {
+                    result.limit = value
+                        .parse()
+                        .map_err(|_| ApiError::new(400, "transaction limit must be 1..100"))?;
+                    if !(1..=100).contains(&result.limit) {
+                        return Err(ApiError::new(400, "transaction limit must be 1..100"));
+                    }
+                }
+                "cursor" => {
+                    if value.len() > 512 {
+                        return Err(ApiError::new(400, "invalid transaction cursor"));
+                    }
+                    let bytes = URL_SAFE_NO_PAD
+                        .decode(&value)
+                        .map_err(|_| ApiError::new(400, "invalid transaction cursor"))?;
+                    let cursor: (DateTime<Utc>, String) = serde_json::from_slice(&bytes)
+                        .map_err(|_| ApiError::new(400, "invalid transaction cursor"))?;
+                    if cursor.1.len() != 32
+                        || !cursor
+                            .1
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return Err(ApiError::new(400, "invalid transaction cursor"));
+                    }
+                    result.before = Some(cursor);
+                }
+                "status" => {
+                    if ![
+                        "applying",
+                        "applying_local",
+                        "pending_confirmation",
+                        "committed",
+                        "rolling_back",
+                        "rolled_back",
+                        "recovery_failed",
+                    ]
+                    .contains(&value.as_str())
+                    {
+                        return Err(ApiError::new(400, "invalid transaction status"));
+                    }
+                    result.status = Some(value);
+                }
+                "q" => {
+                    if value.len() > 128
+                        || value.chars().any(char::is_control)
+                        || value.trim().is_empty()
+                    {
+                        return Err(ApiError::new(
+                            400,
+                            "transaction search must be 1..128 bytes without control characters",
+                        ));
+                    }
+                    result.search = Some(value.trim().to_lowercase());
+                }
+                _ => {
+                    return Err(ApiError::new(
+                        400,
+                        format!("unknown transaction query parameter {key:?}"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn revision_query(query: &str) -> ApiResult<(usize, Option<Version>)> {
     let mut limit = 50;
     let mut before = None;
@@ -2717,6 +2917,7 @@ fn validate_statistics(path: &str, query: &str) -> ApiResult<()> {
         "/api/v1/statistics/link-diagnostics",
         "/api/v1/statistics/gateways",
         "/api/v1/statistics/vnstat",
+        "/api/v1/statistics/vnstat/reporting",
         "/api/v1/statistics/dhcp-relay",
     ]
     .contains(&path)

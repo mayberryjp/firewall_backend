@@ -12,6 +12,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
+    io::Write,
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -328,6 +329,97 @@ fn response(status: u16, value: Value) -> Response {
         .body(Body::from(serde_json::to_vec(&value).unwrap_or_default()))
         .expect("valid response")
 }
+fn compact_read_response(value: Value, headers: &HeaderMap, etag: Option<String>) -> Response {
+    let unchanged = etag.as_ref().is_some_and(|etag| {
+        headers
+            .get_all(header::IF_NONE_MATCH)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| {
+                let v = v.trim();
+                v == "*"
+                    || v.strip_prefix("W/").unwrap_or(v) == etag.strip_prefix("W/").unwrap_or(etag)
+            })
+    });
+    let mut result = if unchanged {
+        Response::builder()
+            .status(304)
+            .body(Body::empty())
+            .expect("valid response")
+    } else {
+        let bytes = match serde_json::to_vec(&value) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::error!(%error, "serialize compact API read");
+                return fail(500, "serialize API response failed", true);
+            }
+        };
+        let gzip = accepts_gzip(headers) && bytes.len() >= 1024;
+        let bytes = if gzip {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            match encoder.write_all(&bytes).and_then(|()| encoder.finish()) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tracing::error!(%error, "compress API read");
+                    return fail(500, "compress API response failed", true);
+                }
+            }
+        } else {
+            bytes
+        };
+        let mut result = Response::builder()
+            .status(200)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(bytes))
+            .expect("valid response");
+        if gzip {
+            set(&mut result, "content-encoding", "gzip");
+        }
+        result
+    };
+    set(&mut result, "vary", "Accept-Encoding");
+    if let Some(etag) = etag {
+        result.headers_mut().insert(
+            header::ETAG,
+            HeaderValue::from_str(&etag).expect("generated ETag"),
+        );
+        set(&mut result, "cache-control", "private, no-cache");
+    }
+    result
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut gzip = None;
+    let mut wildcard = false;
+    for value in headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+    {
+        for encoding in value.split(',') {
+            let mut parts = encoding.trim().split(';');
+            let name = parts.next().unwrap_or("").trim();
+            let mut quality = 1.0_f32;
+            for parameter in parts {
+                if let Some(value) = parameter.trim().strip_prefix("q=") {
+                    quality = value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| (0.0..=1.0).contains(v))
+                        .unwrap_or(0.0);
+                }
+            }
+            if name.eq_ignore_ascii_case("gzip") {
+                gzip = Some(quality > 0.0);
+            } else if name == "*" {
+                wildcard = quality > 0.0;
+            }
+        }
+    }
+    gzip.unwrap_or(wildcard)
+}
 fn fail(status: u16, message: &str, api: bool) -> Response {
     response(
         status,
@@ -441,7 +533,9 @@ async fn front_door(State(app): State<Arc<App>>, request: Request) -> Response {
                 );
                 fail(500, "service unavailable", api)
             });
-    set(&mut result, "cache-control", "no-store");
+    if !result.headers().contains_key(header::CACHE_CONTROL) {
+        set(&mut result, "cache-control", "no-store");
+    }
     set(&mut result, "x-content-type-options", "nosniff");
     set(&mut result, "referrer-policy", "no-referrer");
     set(
@@ -457,7 +551,7 @@ async fn front_door(State(app): State<Arc<App>>, request: Request) -> Response {
         set(
             &mut result,
             "access-control-expose-headers",
-            "Location, WWW-Authenticate, Retry-After",
+            "Location, WWW-Authenticate, Retry-After, ETag, Content-Encoding",
         );
         if preflight {
             set(
@@ -468,7 +562,7 @@ async fn front_door(State(app): State<Arc<App>>, request: Request) -> Response {
             set(
                 &mut result,
                 "access-control-allow-headers",
-                "Authorization, Content-Type",
+                "Authorization, Content-Type, If-None-Match",
             );
         }
     }
@@ -1574,6 +1668,8 @@ fn api(
         &credential.permissions,
         &body,
     );
+    let transaction_generation = engine.transaction_read_generation();
+    drop(engine);
     let mut value = reply.body;
     if reply.status == 200 && method == "GET" && matches!(path, "/api/v1/state" | "/api/v1/runtime")
     {
@@ -1581,7 +1677,37 @@ fn api(
         value["process_health"] = health["process_health"].clone();
         value["active_alerts"] = health["active_alerts"].clone();
     }
-    let mut r = response(reply.status, value);
+    let compact_read = method == "GET"
+        && reply.status == 200
+        && (path == "/api/v1/transactions"
+            || path.starts_with("/api/v1/transactions/")
+            || matches!(
+                path,
+                "/api/v1/statistics/vnstat" | "/api/v1/statistics/vnstat/reporting"
+            ));
+    let mut r = if compact_read {
+        // Validators use journal generations, not serialized configuration snapshots.
+        let etag = if path.starts_with("/api/v1/transactions") {
+            Some(format!(
+                "W/\"{}\"",
+                digest(&format!("{transaction_generation}:{path}?{query}"))
+            ))
+        } else if path == "/api/v1/statistics/vnstat/reporting" {
+            let bytes = match serde_json::to_string(&value) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tracing::error!(%error, "serialize traffic reporting validator");
+                    return fail(500, "serialize reporting response failed", true);
+                }
+            };
+            Some(format!("W/\"{}\"", digest(&bytes)))
+        } else {
+            None
+        };
+        compact_read_response(value, headers, etag)
+    } else {
+        response(reply.status, value)
+    };
     if let Some(location) = reply.location {
         if let Ok(value) = HeaderValue::from_str(&location) {
             r.headers_mut().insert(header::LOCATION, value);

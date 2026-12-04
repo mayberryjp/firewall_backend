@@ -670,7 +670,7 @@ impl Services {
             }
             return Ok(json!({"sample":sample,"gateways":gateways}));
         }
-        if path == "/statistics/vnstat" {
+        if matches!(path, "/statistics/vnstat" | "/statistics/vnstat/reporting") {
             ensure!(self.config.vnstat.enabled, "vnstat is disabled");
             let state = self
                 .workers
@@ -686,6 +686,15 @@ impl Services {
                 .read()
                 .map_err(|_| anyhow::anyhow!("traffic history lock poisoned"))?;
             let database = history.as_ref().context("traffic history unavailable")?;
+            if path == "/statistics/vnstat/reporting" {
+                return Ok(json!({
+                    "scope":database.scope,
+                    "last_report_date":database.last_report_date,
+                    "last_report_error":database.last_report_error,
+                    "sent_datagrams":database.sent_datagrams.to_string(),
+                    "failed_datagrams":database.failed_datagrams.to_string()
+                }));
+            }
             let mut value = serde_json::to_value(database)?;
             stringify_counts(&mut value);
             return Ok(value);
@@ -1275,6 +1284,45 @@ mod tests {
             120
         );
         assert_eq!(both["sent_datagrams"], "0");
+        let original_history = {
+            let mut history = services.traffic_history.write().unwrap();
+            let database = history.as_mut().unwrap();
+            database.sent_datagrams = u64::MAX;
+            database.failed_datagrams = 9_007_199_254_740_993;
+            let record = database.history.last().unwrap().clone();
+            std::mem::replace(&mut database.history, vec![record; 10_000])
+        };
+        let reporting = services
+            .statistics("/api/v1/statistics/vnstat/reporting", "")
+            .unwrap();
+        assert_eq!(
+            reporting,
+            json!({
+                "scope":"host", "last_report_date":null, "last_report_error":null,
+                "sent_datagrams":"18446744073709551615", "failed_datagrams":"9007199254740993"
+            })
+        );
+        let reporting_bytes = serde_json::to_vec(&reporting).unwrap().len();
+        assert!(reporting_bytes < 1024, "{reporting_bytes}");
+        assert!(
+            serde_json::to_vec(&services.statistics("/statistics/vnstat", "").unwrap())
+                .unwrap()
+                .len()
+                > 1024 * 1024
+        );
+        eprintln!("vnstat reporting with 10,000 history records: {reporting_bytes} bytes");
+        assert!(
+            services
+                .statistics("/statistics/vnstat/reporting", "limit=1")
+                .is_err()
+        );
+        {
+            let mut history = services.traffic_history.write().unwrap();
+            let database = history.as_mut().unwrap();
+            database.sent_datagrams = 0;
+            database.failed_datagrams = 0;
+            database.history = original_history;
+        }
         assert_eq!(both, services.statistics("/statistics/vnstat", "").unwrap());
         for query in ["scope=host", "limit=1", "?", " "] {
             assert!(

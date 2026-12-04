@@ -4,6 +4,15 @@
 
 ### Changed
 
+- Replace the unbounded transaction-list archive with cursor-paginated metadata
+  summaries and server-side status/metadata search. Add active/known-ID status
+  reads and a five-field vnStat reporting projection without serializing traffic
+  history. Add authenticated private ETag/304 reads and negotiated gzip on
+  successful transaction/vnStat GETs. Keep full configuration diffs on demand;
+  no persisted-state changes or history deletion. Breaking list/read-input
+  contract, additive endpoints/transport; next automatic calendar version.
+  [Required frontend/proxy coordination 2026-12-04-01](docs/frontend-handoffs/2026-12-04.md#2026-12-04-01-small-vnstat-and-transaction-reads).
+
 - Make nonempty automatic Sando inventory authoritative for missing hosts tagged
   as backend imports from that source: delete those hosts and all their policies/
   rules in the same durable confirmed transaction as additions. Persist protected

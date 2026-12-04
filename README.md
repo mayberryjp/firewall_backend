@@ -140,6 +140,20 @@ See the [traffic contract](FRONTEND_SPEC.md#native-traffic-history) and
 [example](examples/appliance-services.json) for configuration and retained-state
 requirements; there is no vnStat daemon, cron or netcat dependency.
 
+For slow-link management, the vnStat settings page should read only
+`GET /api/v1/statistics/vnstat/reporting` (five reporting fields), not the full
+accounting database. `GET /api/v1/transactions` now returns server-paginated
+metadata summaries (`limit=20`, opaque cursor, optional status/metadata search);
+it no longer downloads every previous/candidate configuration. Poll
+`/api/v1/transactions/active` and `/api/v1/transactions/{id}/status`; fetch full
+`/api/v1/transactions/{id}` only for detail/diffs. Recovery failures stay visible,
+and known-ID status preserves terminal outcomes. Transaction reads and reporting
+support private conditional reads; successful transaction/vnStat reads negotiate
+gzip. See the [API contract](FRONTEND_SPEC.md#compact-read-transport) and
+[required frontend/proxy handoff](docs/frontend-handoffs/2026-12-04.md).
+This changes the transaction-list response shape; deploy coordinated clients.
+No accounting/transaction history is deleted or converted.
+
 Backward compatibility is not a constraint. Invalid or unsupported
 configuration must produce explicit errors rather than permissive defaults or
 successful no-op operations. Existing on-device data must never be deleted to

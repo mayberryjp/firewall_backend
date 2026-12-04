@@ -6,6 +6,16 @@ reader are used. The crate exports the shared `Backend`, `Config`, feature model
 types, `Simulator`, `Engine`, `Reply`, `Transaction` and `PERMISSIONS` interfaces.
 Backend calls are synchronous; callers must serialize access to `Engine`.
 
+Transaction collection reads return bounded metadata pages, not an ID-keyed
+snapshot archive. `GET /api/v1/transactions` supports `limit` (default 20, max
+100), an exclusive cursor, exact status and metadata-only substring search.
+Active/status reads expose the same summaries independently of live observation;
+full detail alone includes previous/candidate configurations and raw errors.
+The daemon uses `Engine::transaction_read_generation` for HTTP validators; its
+random initial generation changes on persistence attempts, including failed
+rollback persistence, and is never saved as configuration or a revision.
+See the [transaction contract](../../FRONTEND_SPEC.md#611-transactions).
+
 ## Current configuration contract
 
 Configuration JSON retains the current networking field names: `ntp`, `syslog`,

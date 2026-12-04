@@ -28,6 +28,7 @@ clap = { version = "4", features = ["derive", "env"] }
 argon2 = "0.5"
 subtle = "2"
 fs2 = "0.4"
+flate2 = "1"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 mime = "0.3"

@@ -111,6 +111,215 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn compact_transaction_reads_compress_validate_and_authenticate_conditional_requests() {
+    use netcontrold::http::Credential;
+    use std::io::Read;
+    let mut fixture = Fixture::new(false);
+    let engine = Arc::new(Mutex::new(
+        Engine::open(
+            &fixture.path.join("summary-state.json"),
+            Box::new(Simulator::new()),
+        )
+        .unwrap(),
+    ));
+    let permissions: Vec<String> = netcontrol_core::PERMISSIONS
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+    let submitted = {
+        let mut engine = engine.lock().unwrap();
+        let config = engine.saved_configuration().clone();
+        let revision = engine.committed_revision();
+        engine.request(
+            "POST",
+            "/api/v1/transactions",
+            "",
+            "operator",
+            &permissions,
+            &serde_json::to_vec(&json!({"config":config,"base_revision":revision,
+                "confirm_timeout_seconds":300,"description":"x".repeat(1024)}))
+            .unwrap(),
+        )
+    };
+    assert_eq!(submitted.status, 202, "{}", submitted.body);
+    let id = submitted.body["id"].as_str().unwrap().to_owned();
+    fixture.router = router(App::new(
+        engine.clone(),
+        Authentication::Scoped(vec![
+            Credential {
+                name: "reader".into(),
+                token_sha256: netcontrold::identity::digest("reader"),
+                permissions: vec!["state.read".into()],
+            },
+            Credential {
+                name: "no-read".into(),
+                token_sha256: netcontrold::identity::digest("no-read"),
+                permissions: vec![],
+            },
+        ]),
+        false,
+    ));
+    async fn get(
+        router: &axum::Router,
+        path: &str,
+        token: &str,
+        encoding: &str,
+        etag: &str,
+    ) -> (u16, axum::http::HeaderMap, Vec<u8>) {
+        let request = Request::builder()
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("accept-encoding", encoding)
+            .header("if-none-match", etag)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, headers, bytes)
+    }
+    let path = "/api/v1/transactions";
+    let plain = get(&fixture.router, path, "reader", "", "").await;
+    assert_eq!(plain.0, 200);
+    assert!(plain.1.get("content-encoding").is_none());
+    assert_eq!(plain.1["cache-control"], "private, no-cache");
+    let etag = plain.1["etag"].to_str().unwrap();
+    let compressed = get(&fixture.router, path, "reader", "gzip", "").await;
+    assert_eq!(compressed.0, 200);
+    assert_eq!(compressed.1["content-encoding"], "gzip");
+    assert_eq!(compressed.1["vary"], "Accept-Encoding");
+    assert_eq!(compressed.1["etag"], etag);
+    assert!(compressed.2.len() < plain.2.len() / 2);
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(compressed.2.as_slice())
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, plain.2);
+    let json: Value = serde_json::from_slice(&decoded).unwrap();
+    assert!(json["transactions"][0].get("candidate").is_none());
+    for encoding in ["gzip;q=0, *;q=1", "gzip;q=bad", "br", "gzip;q=0.0"] {
+        let response = get(&fixture.router, path, "reader", encoding, "").await;
+        assert_eq!(response.0, 200);
+        assert!(response.1.get("content-encoding").is_none(), "{encoding}");
+    }
+    for validator in [
+        etag.to_owned(),
+        etag.strip_prefix("W/").unwrap().to_owned(),
+        format!("\"other\", {etag}"),
+        "*".into(),
+    ] {
+        let unchanged = get(&fixture.router, path, "reader", "gzip", &validator).await;
+        assert_eq!(unchanged.0, 304, "{validator}");
+        assert!(unchanged.2.is_empty());
+        assert_eq!(unchanged.1["etag"], etag);
+    }
+    assert_eq!(
+        get(&fixture.router, path, "invalid", "gzip", etag).await.0,
+        401
+    );
+    assert_eq!(
+        get(&fixture.router, path, "no-read", "gzip", etag).await.0,
+        403
+    );
+    assert_eq!(
+        get(
+            &fixture.router,
+            "/api/v1/transactions?limit=0",
+            "reader",
+            "",
+            "*"
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        get(
+            &fixture.router,
+            "/api/v1/transactions?limit=1",
+            "reader",
+            "",
+            etag
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        get(
+            &fixture.router,
+            "/api/v1/transactions/unknown/status",
+            "reader",
+            "",
+            "*"
+        )
+        .await
+        .0,
+        404
+    );
+    let confirmed = engine.lock().unwrap().request(
+        "POST",
+        &format!("/api/v1/transactions/{id}/confirm"),
+        "",
+        "operator",
+        &permissions,
+        &[],
+    );
+    assert_eq!(confirmed.status, 200);
+    let changed = get(&fixture.router, path, "reader", "", etag).await;
+    assert_eq!(changed.0, 200);
+    assert_ne!(changed.1["etag"], etag);
+    let known = get(
+        &fixture.router,
+        &format!("/api/v1/transactions/{id}/status"),
+        "reader",
+        "",
+        "",
+    )
+    .await;
+    let known: Value = serde_json::from_slice(&known.2).unwrap();
+    assert_eq!(known["status"], "committed");
+    assert!(known.get("previous").is_none());
+    let response = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri(path)
+                .header("origin", "https://frontend.example")
+                .header("access-control-request-method", "GET")
+                .header(
+                    "access-control-request-headers",
+                    "authorization,if-none-match",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        response.headers()["access-control-allow-headers"]
+            .to_str()
+            .unwrap()
+            .contains("If-None-Match")
+    );
+    assert!(
+        response.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap()
+            .contains("ETag")
+    );
+}
+
+#[tokio::test]
 async fn routine_http_requests_do_not_emit_completion_events() {
     use tracing::instrument::WithSubscriber;
     let fixture = Fixture::new(false);
@@ -2241,7 +2450,7 @@ async fn login_rate_limit_and_api_error_shape() {
     assert_eq!(headers["www-authenticate"], "Bearer");
     assert_eq!(
         headers["access-control-expose-headers"],
-        "Location, WWW-Authenticate, Retry-After"
+        "Location, WWW-Authenticate, Retry-After, ETag, Content-Encoding"
     );
     assert_eq!(
         body,

@@ -3215,6 +3215,30 @@ Simulator status is simulated without processes, time changes, or real history.
 
 #### Native traffic history
 
+The vnStat **configuration page must not fetch accounting history**. Use
+authenticated `state.read` `GET /api/v1/statistics/vnstat/reporting`, with no
+body/query, for this exact projection:
+
+```ts
+interface TrafficReporting {
+  scope: "host";
+  last_report_date: string | null;
+  last_report_error: string | null;
+  sent_datagrams: string;
+  failed_datagrams: string;
+}
+```
+
+Dates are local `YYYY-MM-DD`; counters are unsigned decimal strings. Read enabled/
+collector settings from configuration, not this response. The backend reads these
+five maintained fields directly without serializing interfaces/history. Disabled,
+failed, not-ready and simulator reporting returns `503`, not zero counters;
+unsupported query/body is `400`, non-GET `405`, unknown suffix `404`.
+Reporting supports authenticated conditional reads described in
+[compact-read transport](#compact-read-transport). Error text remains nullable
+and must remain visible. Successful normal reporting is expected below 1 KiB;
+this is a performance target, not a truncation rule for error messages.
+
 Authenticated `state.read` GET `/api/v1/statistics/vnstat` returns one host-wide
 database. The former `/host` and `/managed` suffixes are removed (`404`).
 No query parameters are supported (`400`); unknown suffixes are `404`,
@@ -8280,12 +8304,45 @@ Provide JSON import/export:
 
 ### 6.11 Transactions
 
-List columns: status, transaction ID, description, actor, submitted time, base
-revision, committed time/by, restore source, and deadline where relevant.
-The endpoint returns an ID-keyed object, not a paginated array. Sort locally by
-known submitted time descending, with deterministic ID tie-breaking; place missing
-timestamps in a clearly labeled unknown-date group. Provide client-side filtering
-and pagination without pretending there is server-side search.
+List columns: status, transaction ID, description, actor, submitted time, base/
+committed revision, committed time/by, restore source, and deadline where relevant.
+`GET /api/v1/transactions` now returns `TransactionPage`, **not** an ID-keyed
+archive. Summaries exclude `candidate`, `previous` and raw `error`; `has_error`
+signals a reason/error available in full detail, not necessarily failed recovery.
+Never validate a summary using the full `Transaction` schema.
+
+All transaction reads require API-key authentication and `state.read`, independently
+of live network observation. GET bodies are rejected (`400`). List parameters:
+
+| Parameter | Default | Contract |
+| --- | --- | --- |
+| `limit` | `20` | Integer 1..100 |
+| `cursor` | absent | Opaque exclusive position from `next_cursor`; pass unchanged |
+| `status` | absent | One exact `TransactionStatus`; absent includes every status |
+| `q` | absent | Case-insensitive substring in ID, actor, description, confirmer, base/result revision only; trimmed, 1..128 UTF-8 bytes before trimming, no control characters |
+
+Query maximum 2048 bytes; duplicate, unknown, empty, malformed parameters,
+invalid limits/status/cursors return `400`. Search does **not** inspect configuration
+snapshots or raw errors. AND status/search filters before pagination. Newest
+`submitted_at` first, then descending ID for ties. Pages contain at most `limit`
+rows; nullable `next_cursor` is null at the end. Changing filters resets paging.
+Newer insertions do not shift an existing exclusive cursor; metadata/status are
+live, not a frozen history snapshot. Do not promise a stable total count.
+The backend projects metadata from in-memory transactions, never serializing the
+entire archive for a list. A normal 20-row page should be tens of KiB regardless
+of snapshot sizes/history length; no snapshots or retention changes are made.
+
+`GET /api/v1/transactions/active` returns
+`{transactions: TransactionSummary[]}` without query parameters. The engine allows
+at most one nonterminal transaction: include `applying`, `applying_local`,
+`pending_confirmation`, `rolling_back` and **`recovery_failed`**; terminal outcomes
+are absent. `GET /api/v1/transactions/{id}/status` returns one `TransactionSummary`,
+including terminal outcomes (`404` only for an unknown ID). No query on status/
+detail (`400`); active/status are read-only (`405` for other methods).
+Poll active summaries globally; poll a known ID's status until its terminal
+outcome is known. Disappearance from active is not proof of success.
+Refresh history on entry, filter/page changes and lifecycle completion, not every
+poll. Keep page/active/status/full-detail caches distinct.
 
 Detail: status, full raw error/reason, candidate-versus-previous comparison,
 timestamps, provenance, deadline, actor/confirmer, links to base/result revisions,
@@ -8389,9 +8446,11 @@ The UI cannot promise independently observable real-time progress.
 A network error/timeout after a POST means **Outcome unknown**, not Failed safely.
 Client abort does not undo durable intent.
 
-If a transaction ID is known, read it directly. Otherwise read `/transactions`
-and `/state`, compare the pre-submit transaction ID set/base/candidate/description,
-and show any plausible new transaction. These are correlation hints, not
+If a transaction ID is known, poll `/transactions/{id}/status` directly, then
+load detail when needed. Otherwise read `/transactions/active` and recent paginated
+`/transactions` summaries independently of `/state`; page further if needed.
+Compare pre-submit IDs/base/description/actor/time and fetch full details only
+for plausible candidates to compare configurations. These are correlation hints, not
 idempotency keys. In multi-operator cases do not assume a similar transaction
 belongs to this request. Require operator reconciliation when ambiguous.
 
@@ -8399,7 +8458,7 @@ Block repeat submission until the outcome is established. Keep the frozen
 candidate available for comparison/export. The API has no idempotency-key or
 client-request-ID support.
 
-On reconnect or reload after credential entry, fetch transactions independently
+On reconnect or reload after credential entry, fetch active summaries independently
 of `/state`. Find nonterminal transactions even if observation fails, show their
 detail, and expose recovery. Do not assume the absence of a local draft means no
 transaction is active. Other tabs/operators may perform lifecycle actions;
@@ -8517,7 +8576,8 @@ identified as frontend presets and never applied silently to existing records.
 
 - All networking `/api/v1` requests: `Authorization: Bearer <token>`.
 - JSON-body POST requests: `Content-Type: application/json`.
-- Responses are JSON with `Cache-Control: no-store`.
+- Responses are JSON with `Cache-Control: no-store`, except the successful
+  authenticated compact reads below, whose `304` responses have no JSON body.
 - JSON-body requests have a 1 MiB limit; unknown envelope fields/trailing JSON values fail.
   Unknown keys inside a submitted `config` are dropped and listed instead.
   Measure the complete serialized UTF-8 request, not only the config.
@@ -8528,6 +8588,37 @@ identified as frontend presets and never applied silently to existing records.
 - Reads can invoke live observation. Fetch `/state` once for aggregate data rather
   than issuing every resource GET on each refresh.
 - Resource GETs return observed configuration, not desired/draft data.
+
+#### Compact-read transport
+
+Successful GET transaction list/active/status/full-detail and vnStat reporting
+responses provide a weak opaque `ETag` and `Cache-Control: private, no-cache`.
+They accept `If-None-Match` (a validator list or `*`) and return **bodyless `304`**
+when unchanged. Authentication, permissions, input validation and resource
+existence are checked even on conditional requests. Errors retain `no-store`
+and never become `304`. Transaction validators derive from an in-memory journal
+generation (including lifecycle writes/failures), resource path and exact query;
+restart invalidates them. Unrelated journal writes can invalidate them too.
+Reporting validators cover only the five-field projection, not traffic samples.
+There is no full-archive serialization/hash to produce validators.
+
+Those GETs and full vnStat history support negotiated `gzip` for JSON bodies
+of at least 1024 bytes and send `Vary: Accept-Encoding`. Explicit `gzip;q=0`
+disables gzip even with `*`; absent/unsupported encodings get identity.
+No compression of credential-management responses or transaction POSTs is added.
+Full history stays `no-store` with no validator.
+
+The client must retain a successful response and its ETag, keyed by firewall,
+credential context and exact resource/query, to use `304`; never JSON-parse `304`
+or treat it as empty data. Clear private caches on logout/credential/device change;
+do not place configuration snapshots in shared/persistent caches. Existing
+`no-store`/JSON-only clients must be updated before sending validators.
+CORS permits `If-None-Match` and exposes `ETag`/`Content-Encoding`.
+Registry proxies must forward validators and status, handle bodyless `304`,
+and preserve `Vary`/cache directives. If decoding upstream gzip or redacting
+JSON, remove stale encoding/length/validators and negotiate downstream encoding
+after redaction; never label decoded bytes gzip or reuse a pre-redaction validator.
+Registry and frontend implementation/integration are outside this repository.
 
 ### 9.2 Endpoint inventory
 
@@ -8585,7 +8676,9 @@ Paths below are relative to `/api/v1`.
 | GET | `/statistics/gateways` | `{sample, monitors: GatewayMonitorStatistics[]}` |
 | GET | `/statistics/gateways/{name}` | `{sample, monitor: GatewayMonitorStatistics}` |
 | GET | `/services/gateway-monitoring/status` | `{monitors: GatewayMonitorStatistics[], error: string}` |
-| GET | `/transactions` | `Record<string, Transaction>` |
+| GET | `/transactions?limit=20&cursor=…&status=…&q=…` | `TransactionPage`; filters/cursor optional |
+| GET | `/transactions/active` | `{transactions: TransactionSummary[]}`; no body/query |
+| GET | `/transactions/{id}/status` | `TransactionSummary`; no body/query |
 | GET | `/transactions/{id}` | `Transaction` |
 | GET | `/revisions?limit=50&before_revision=N` | `RevisionPage` |
 | GET | `/revisions/latest` | `Revision`; latest committed configuration, independent of live observation |
@@ -8603,6 +8696,7 @@ Paths below are relative to `/api/v1`.
 | GET | `/services/ntp/status` | `{instances: ApplianceServiceStatus[], error}` |
 | GET | `/services/syslog/status` | `{instances: ApplianceServiceStatus[], error}` |
 | GET | `/services/vnstat/status` | `{instances: ApplianceServiceStatus[], error}`; one host-wide worker |
+| GET | `/statistics/vnstat/reporting` | `TrafficReporting`; no body/query, no accounting history |
 | GET | `/statistics/vnstat` | `TrafficDatabase`, v2 host-wide calendar accounting |
 | POST | `/services/ntp/reconcile` | No body -> `RuntimeState`; all enabled services |
 | POST | `/services/syslog/reconcile` | No body -> `RuntimeState`; all enabled services |
@@ -9123,6 +9217,25 @@ interface Transaction {
   committed_at: Timestamp | null;
   committed_by?: string;
   restored_from_revision?: RevisionNumber;
+}
+
+interface TransactionSummary {
+  id: string;
+  actor: string;
+  status: TransactionStatus;
+  base_revision: RevisionNumber;
+  committed_revision: RevisionNumber | null;
+  confirmation_deadline: Timestamp | null;
+  description: string; // Empty when absent.
+  submitted_at: Timestamp;
+  committed_at: Timestamp | null;
+  committed_by: string; // Empty before commit.
+  restored_from_revision: RevisionNumber | null;
+  has_error: boolean; // Fetch full detail for the raw reason/error.
+}
+interface TransactionPage {
+  transactions: TransactionSummary[];
+  next_cursor: string | null;
 }
 
 interface StateView {

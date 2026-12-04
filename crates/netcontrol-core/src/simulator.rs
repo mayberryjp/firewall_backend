@@ -340,7 +340,10 @@ impl Backend for Simulator {
                 "sections":sections
             }));
         }
-        if path == "/api/v1/statistics/vnstat" {
+        if matches!(
+            path,
+            "/api/v1/statistics/vnstat" | "/api/v1/statistics/vnstat/reporting"
+        ) {
             ensure!(config.vnstat.enabled, "vnstat is disabled");
             anyhow::bail!(
                 "traffic history unavailable: simulator does not collect traffic counters"
