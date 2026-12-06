@@ -724,12 +724,14 @@ Interactive installs review every physical Ethernet port and existing 802.1Q
 VLAN, offer new VLANs with explicit name/parent/ID, then ask for each interface's
 WAN/LAN/unassigned role and DHCP/static IPv4. Unassigned means no address, suitable
 for a trunk. Static WAN requires an on-link gateway and 1..8 unique IPv4 DNS
-servers. Select exactly one WAN and a private static management LAN; multiple
+servers. Select one or more WANs and a private static management LAN; multiple
 trusted LANs, nested VLANs and WAN/LAN on a single shared physical trunk are
 supported. At least one physical Ethernet port is required; Wi-Fi/other virtual
 links are not wizard candidates. All planned links are up at MTU 1500.
-Invalid fields are prompted again; invalid combinations restart role/address
-review. A full summary and explicit `yes` are required before takeover; EOF,
+Invalid fields are prompted again; invalid combinations retain all selections.
+Users choose one interface to edit with previous-answer defaults, or leave that
+selection empty to change management only. A full summary and explicit `yes`
+are required before takeover; EOF,
 empty confirmation and `no` cancel. Dependencies/releases are installed/downloaded
 before the wizard, but service/network preparation waits for confirmation.
 Unattended installation requires `--network-plan FILE --yes`; interactive
@@ -753,17 +755,21 @@ Management LAN addresses must be canonical usable RFC1918 IPv4 hosts, prefixes
 8..30, entirely within private space and not a network/broadcast address.
 Other static addresses use usable unicast IPv4 hosts/prefixes 1..32; all static
 subnets must be nonoverlapping. DHCP subnet conflicts/reachability require live
-acceptance. DHCP-client installer route metrics are WAN 100 and LAN 600.
+acceptance. Static/DHCP WAN default-route metrics are 100, 200, ... in WAN plan
+order, with lower metrics preferred. LAN DHCP clients use metric 600 and
+`use_default_route:false`. This prevents LAN defaults from overriding WANs;
+no health-based failover or load balancing is configured. Plan JSON fields are
+unchanged; route preference is derived from interface order.
 The reviewed plan replaces imported addressing/routes/DNS/firewall, retaining
 captured kernel ownership and system/software metadata. Other imported Ethernet
 links outside physical discovery are down/unassigned/unaddressed; omitted virtual
 topology is removed from desired state.
 The starter input policy trusts **all configured LANs**, not only management.
-Forwarding allows new traffic only from LAN ingress to the selected WAN egress;
+Forwarding allows new traffic only from LAN ingress to any selected WAN egress;
 new inter-LAN and unsolicited WAN forwarding are dropped. Input default is drop,
 with LAN allow-all and WAN UDP destination-port 68 only when it uses DHCP.
 Loopback and established/related replies remain implicit; global ICMP bypass is
-disabled. IPv4 masquerade matches static LAN subnets out WAN; if any LAN uses a
+disabled. IPv4 masquerade matches static LAN subnets out every WAN; if any LAN uses a
 DHCP client, masquerade has no source filter because that subnet is unknown,
 while forwarding ingress/egress policy still applies. No DHCP/DNS server,
 IPv6 setup, multi-WAN failover, bridge/bond, Wi-Fi association or PPPoE wizard.

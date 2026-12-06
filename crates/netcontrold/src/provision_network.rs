@@ -139,7 +139,7 @@ impl NetworkPlan {
         };
         let mut names = BTreeSet::new();
         let mut prefixes: Vec<&str> = Vec::new();
-        let mut gateways = 0;
+        let mut wan_metric = 100;
         for link in &self.interfaces {
             ensure!(
                 valid_interface_name(&link.name) && names.insert(link.name.clone()),
@@ -160,6 +160,13 @@ impl NetworkPlan {
                     vlan.parent
                 );
             }
+            let route_metric = if link.role == "wan" {
+                let metric = wan_metric;
+                wan_metric += 100;
+                metric
+            } else {
+                600
+            };
             if let Some(existing) = saved.interfaces.iter().find(|i| i.name == link.name) {
                 ensure!(
                     existing.vlan == link.vlan
@@ -193,7 +200,8 @@ impl NetworkPlan {
                     config.dhcp_clients.insert(
                         link.name.clone(),
                         netcontrol_core::DHCPClientConfig {
-                            route_metric: if link.role == "wan" { 100 } else { 600 },
+                            route_metric,
+                            use_default_route: link.role == "wan",
                             ..Default::default()
                         },
                     );
@@ -225,9 +233,8 @@ impl NetworkPlan {
                         host_prefix(&format!("{gateway}/{prefix}"))?;
                         config.routes.push(serde_json::from_value(json!({
                             "destination":"0.0.0.0/0", "gateway":gateway,
-                            "interface":link.name, "table":254, "metric":100
+                            "interface":link.name, "table":254, "metric":route_metric
                         }))?);
-                        gateways += 1;
                     }
                     ensure!(
                         dns.len() <= 8
@@ -251,16 +258,11 @@ impl NetworkPlan {
             }
             config.interfaces.push(interface);
         }
-        ensure!(
-            gateways <= 1,
-            "only one static default gateway is supported"
-        );
         let wans: Vec<_> = self.interfaces.iter().filter(|i| i.role == "wan").collect();
         ensure!(
-            wans.len() == 1,
-            "select exactly one WAN for the starter policy"
+            !wans.is_empty(),
+            "select at least one WAN for the starter policy"
         );
-        let wan = &wans[0].name;
         let management = self.management_address()?;
         let (ip, prefix) = host_prefix(management)?;
         ensure!(
@@ -279,7 +281,11 @@ impl NetworkPlan {
         let mut sources = BTreeSet::new();
         for link in &self.interfaces {
             if link.role == "lan" {
-                forwarding.push(json!({"interface":link.name, "rules":[{"out_interface":wan,"action":"accept"}]}));
+                let rules: Vec<_> = wans
+                    .iter()
+                    .map(|wan| json!({"out_interface":wan.name,"action":"accept"}))
+                    .collect();
+                forwarding.push(json!({"interface":link.name, "rules":rules}));
                 input.push(json!({"interface":link.name,"rules":[{"action":"accept"}]}));
                 sources.insert(match &link.ipv4 {
                     Addressing::Static { address, .. } => subnet(address)?,
@@ -299,9 +305,11 @@ impl NetworkPlan {
         }
         let nat: Vec<_> = sources
             .iter()
-            .map(|source| {
-                json!({
-                    "family":"ipv4","source":source,"out_interface":wan
+            .flat_map(|source| {
+                wans.iter().map(move |wan| {
+                    json!({
+                        "family":"ipv4","source":source,"out_interface":wan.name
+                    })
                 })
             })
             .collect();
@@ -442,7 +450,7 @@ pub fn wizard(
 ) -> Result<NetworkPlan> {
     writeln!(
         output,
-        "IPv4 interface setup. All LANs are trusted for router access. LAN forwarding is allowed only to WAN.\nNo DHCP/DNS server is installed. Unassigned ports carry no IP; use them as VLAN parents.\nExisting networking/firewall will be replaced; IPv6 stays disabled. Use a local console."
+        "IPv4 interface setup. All LANs are trusted for router access. LAN forwarding is allowed only to WANs.\nOne or more WANs are supported; defaults prefer WANs in listed order (metrics 100, 200, ...), without health-based failover.\nNo DHCP/DNS server is installed. Unassigned ports carry no IP; use them as VLAN parents.\nExisting networking/firewall will be replaced; IPv6 stays disabled. Use a local console."
     )?;
     for link in &links {
         writeln!(
@@ -503,14 +511,22 @@ pub fn wizard(
             ipv4: Addressing::None {},
         });
     }
+    let mut review_interface: Option<String> = None;
+    let mut management_interface = String::new();
     loop {
         for link in &mut links {
+            if review_interface
+                .as_ref()
+                .is_some_and(|name| name != &link.name)
+            {
+                continue;
+            }
             writeln!(output, "\nInterface {}", link.name)?;
             link.role = choice(
                 input,
                 output,
                 "Role wan/lan/unassigned",
-                "unassigned",
+                &link.role,
                 &["wan", "lan", "unassigned"],
             )?;
             if link.role == "unassigned" {
@@ -521,7 +537,12 @@ pub fn wizard(
                 input,
                 output,
                 "IPv4 dhcp/static",
-                if link.role == "wan" { "dhcp" } else { "static" },
+                match &link.ipv4 {
+                    Addressing::Dhcp {} => "dhcp",
+                    Addressing::Static { .. } => "static",
+                    Addressing::None {} if link.role == "wan" => "dhcp",
+                    Addressing::None {} => "static",
+                },
                 &["dhcp", "static"],
             )?;
             link.ipv4 = if method == "dhcp" {
@@ -532,10 +553,10 @@ pub fn wizard(
                         input,
                         output,
                         "IPv4 host/prefix",
-                        if link.role == "lan" {
-                            "192.168.0.1/24"
-                        } else {
-                            ""
+                        match &link.ipv4 {
+                            Addressing::Static { address, .. } => address,
+                            _ if link.role == "lan" => "192.168.0.1/24",
+                            _ => "",
                         },
                     )?;
                     match host_prefix(&address) {
@@ -547,7 +568,13 @@ pub fn wizard(
                 let mut dns = Vec::new();
                 if link.role == "wan" {
                     gateway = Some(loop {
-                        let value = ask(input, output, "WAN gateway IPv4 (on-link)", "")?;
+                        let default = match &link.ipv4 {
+                            Addressing::Static {
+                                gateway: Some(ip), ..
+                            } => ip.to_string(),
+                            _ => String::new(),
+                        };
+                        let value = ask(input, output, "WAN gateway IPv4 (on-link)", &default)?;
                         if let Ok(ip) = value.parse::<Ipv4Addr>()
                             && usable_ip(ip)
                             && let Ok((host, prefix)) = host_prefix(&address)
@@ -560,11 +587,19 @@ pub fn wizard(
                         writeln!(output, "Enter a different usable on-link IPv4 gateway.")?;
                     });
                     dns = loop {
+                        let default = match &link.ipv4 {
+                            Addressing::Static { dns, .. } => dns
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            _ => String::new(),
+                        };
                         let value = ask(
                             input,
                             output,
                             "DNS IPv4 servers (space-separated, 1..8)",
-                            "",
+                            &default,
                         )?;
                         if let Ok(servers) = value
                             .split_whitespace()
@@ -587,21 +622,36 @@ pub fn wizard(
                 }
             };
         }
-        let management_interface = ask(
+        management_interface = ask(
             input,
             output,
             "Management LAN interface (must have a private static IPv4)",
-            "",
+            &management_interface,
         )?;
         let plan = NetworkPlan {
-            management_interface,
+            management_interface: management_interface.clone(),
             interfaces: links.clone(),
         };
         if let Err(error) = plan.candidate(&Config::default()) {
             writeln!(
                 output,
-                "Invalid network plan: {error:#}\nReview interface roles and addressing again."
+                "Invalid network plan: {error:#}\nExisting selections are retained. Correct one interface or the management selection."
             )?;
+            review_interface = Some(loop {
+                let name = ask(
+                    input,
+                    output,
+                    "Interface to edit (empty = management only)",
+                    "",
+                )?;
+                if name.is_empty() || links.iter().any(|link| link.name == name) {
+                    break name;
+                }
+                writeln!(
+                    output,
+                    "Choose a listed interface or leave empty for management."
+                )?;
+            });
             continue;
         }
         writeln!(
@@ -611,7 +661,7 @@ pub fn wizard(
         )?;
         writeln!(
             output,
-            "Starter policy: router access from ALL LANs; LAN -> WAN only, IPv4 masquerade; unsolicited WAN input/forwarding dropped (DHCP replies allowed). Existing firewall rules are replaced.\nNo connectivity rollback. No DHCP/DNS server; clients need their own addressing and DNS."
+            "Starter policy: router access from ALL LANs; LAN -> every WAN only, IPv4 masquerade on every WAN; unsolicited WAN input/forwarding dropped (DHCP replies allowed). Existing firewall rules are replaced.\nWAN defaults prefer listed order (metrics 100, 200, ...); LAN DHCP defaults are disabled. No health-based failover or load balancing.\nNo connectivity rollback. No DHCP/DNS server; clients need their own addressing and DNS."
         )?;
         ensure!(
             choice(
@@ -707,6 +757,96 @@ mod tests {
         assert_eq!(wan.rules.len(), 1);
         assert_eq!(wan.rules[0].protocol, "udp");
         assert_eq!(wan.rules[0].destination_ports, [68]);
+    }
+
+    #[test]
+    fn dual_wans_support_dhcp_static_and_mixed_defaults_and_policy() {
+        let static_wan = |address: &str, gateway: &str| Addressing::Static {
+            address: address.into(),
+            gateway: Some(gateway.parse().unwrap()),
+            dns: vec!["192.0.2.53".parse().unwrap()],
+        };
+        for (first, second) in [
+            (Addressing::Dhcp {}, Addressing::Dhcp {}),
+            (
+                static_wan("198.51.100.2/24", "198.51.100.1"),
+                Addressing::Dhcp {},
+            ),
+            (
+                Addressing::Dhcp {},
+                static_wan("203.0.113.2/24", "203.0.113.1"),
+            ),
+            (
+                static_wan("198.51.100.2/24", "198.51.100.1"),
+                static_wan("203.0.113.2/24", "203.0.113.1"),
+            ),
+        ] {
+            let mut plan = plan();
+            plan.interfaces[1].ipv4 = first;
+            plan.interfaces.push(PlannedInterface {
+                name: "wan30".into(),
+                role: "wan".into(),
+                vlan: Some(VLAN {
+                    parent: "eth0".into(),
+                    id: 30,
+                }),
+                ipv4: second,
+            });
+            let config = plan.candidate(&Config::default()).unwrap();
+            for (wan, metric) in [("wan20", 100), ("wan30", 200)] {
+                if let Some(client) = config.dhcp_clients.get(wan) {
+                    assert_eq!(client.route_metric, metric);
+                    assert!(client.use_default_route);
+                } else {
+                    let route = config.routes.iter().find(|r| r.interface == wan).unwrap();
+                    assert_eq!(route.destination, "0.0.0.0/0");
+                    assert_eq!(route.metric, i64::from(metric));
+                }
+                let input = config.firewall.input.as_ref().unwrap();
+                let rules = input.interfaces.iter().find(|i| i.interface == wan);
+                assert_eq!(rules.is_some(), config.dhcp_clients.contains_key(wan));
+                if let Some(rules) = rules {
+                    assert_eq!(rules.rules.len(), 1);
+                    assert_eq!(rules.rules[0].protocol, "udp");
+                    assert_eq!(rules.rules[0].destination_ports, [68]);
+                }
+                let nat: Vec<_> = config
+                    .firewall
+                    .nat
+                    .masquerade
+                    .iter()
+                    .filter(|rule| rule.out_interface == wan)
+                    .collect();
+                assert_eq!(nat.len(), 2);
+                assert!(nat.iter().any(|rule| rule.source == "192.168.50.0/24"));
+                assert!(nat.iter().any(|rule| rule.source == "10.60.0.0/24"));
+            }
+            let policies = serde_json::to_value(&config.firewall.policies).unwrap();
+            for policy in policies["interfaces"].as_array().unwrap() {
+                assert_eq!(policy["rules"].as_array().unwrap().len(), 2);
+                assert_eq!(policy["rules"][0]["out_interface"], "wan20");
+                assert_eq!(policy["rules"][1]["out_interface"], "wan30");
+                assert!(
+                    policy["rules"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|r| r["action"] == "accept")
+                );
+            }
+            plan.interfaces[3].ipv4 = Addressing::Dhcp {};
+            let config = plan.candidate(&Config::default()).unwrap();
+            assert!(!config.dhcp_clients["lan60"].use_default_route);
+            assert_eq!(config.firewall.nat.masquerade.len(), 2);
+            assert!(
+                config
+                    .firewall
+                    .nat
+                    .masquerade
+                    .iter()
+                    .all(|r| r.source.is_empty())
+            );
+        }
     }
 
     #[test]
@@ -858,6 +998,61 @@ mod tests {
     }
 
     #[test]
+    fn wizard_accepts_two_wans_without_restarting_review() {
+        let mut links = plan().interfaces;
+        links[3].role = "wan".into();
+        let input = concat!(
+            "no\nunassigned\nwan\ndhcp\nlan\nstatic\n192.168.50.1/24\n",
+            "wan\ndhcp\nlan50\nyes\n"
+        );
+        let mut output = Vec::new();
+        let result = wizard(&mut input.as_bytes(), &mut output, links).unwrap();
+        assert_eq!(
+            result
+                .candidate(&Config::default())
+                .unwrap()
+                .dhcp_clients
+                .len(),
+            2
+        );
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("Invalid network plan"));
+        assert_eq!(output.matches("\nInterface ").count(), 4);
+    }
+
+    #[test]
+    fn wizard_corrects_only_selected_interface_and_retains_other_answers() {
+        let input = concat!(
+            "no\nunassigned\nwan\ndhcp\nlan\nstatic\n192.168.50.1/24\n",
+            "lan\nstatic\n192.168.50.2/24\nlan50\n",
+            "lan60\n\n\n10.60.0.1/24\nmissing\n",
+            "\nlan50\nyes\n"
+        );
+        let mut output = Vec::new();
+        let result = wizard(&mut input.as_bytes(), &mut output, plan().interfaces).unwrap();
+        let config = result.candidate(&Config::default()).unwrap();
+        assert_eq!(result.management_interface, "lan50");
+        assert_eq!(config.dhcp_clients["wan20"].route_metric, 100);
+        assert_eq!(
+            config
+                .interfaces
+                .iter()
+                .find(|i| i.name == "lan60")
+                .unwrap()
+                .addresses,
+            ["10.60.0.1/24"]
+        );
+        let output = String::from_utf8(output).unwrap();
+        for name in ["eth0", "wan20", "lan50"] {
+            assert_eq!(output.matches(&format!("\nInterface {name}\n")).count(), 1);
+        }
+        assert_eq!(output.matches("\nInterface lan60\n").count(), 2);
+        assert!(output.contains("static subnets overlap"));
+        assert!(output.contains("management interface must be a configured LAN"));
+        assert!(output.contains("Existing selections are retained"));
+    }
+
+    #[test]
     fn discovery_lists_single_physical_trunk_and_orders_existing_vlan_parents() {
         let directory = tempfile::tempdir().unwrap();
         for name in ["eth0", "wifi0", "lo", "virtual0"] {
@@ -893,7 +1088,13 @@ mod tests {
         let mut engine =
             netcontrol_core::Engine::open(&state, Box::new(netcontrol_core::Simulator::new()))
                 .unwrap();
-        let plan = plan();
+        let mut plan = plan();
+        plan.interfaces[3].role = "wan".into();
+        plan.interfaces[3].ipv4 = Addressing::Static {
+            address: "203.0.113.2/24".into(),
+            gateway: Some("203.0.113.1".parse().unwrap()),
+            dns: vec!["192.0.2.53".parse().unwrap()],
+        };
         plan.apply(&mut engine).unwrap();
         assert_eq!(engine.saved_configuration().interfaces.len(), 4);
         assert!(plan.apply(&mut engine).is_err());
@@ -904,5 +1105,14 @@ mod tests {
                 .unwrap();
         assert_eq!(engine.saved_configuration().interfaces.len(), 4);
         assert_eq!(engine.saved_configuration().firewall.policy, "drop");
+        assert_eq!(engine.saved_configuration().routes[0].metric, 200);
+        assert_eq!(
+            engine.saved_configuration().dhcp_clients["wan20"].route_metric,
+            100
+        );
+        assert_eq!(
+            engine.saved_configuration().firewall.nat.masquerade.len(),
+            2
+        );
     }
 }

@@ -1040,7 +1040,7 @@ Tagged WAN and LAN may share one unaddressed physical trunk.
 The wizard then reviews every listed interface:
 
 - Select `wan`, `lan` or `unassigned`; there is no automatic WAN choice.
-  Exactly one WAN and at least one LAN are required.
+  One or more WANs and at least one LAN are required.
 - Assigned links use DHCPv4 or static IPv4. Unassigned links have no IP and
   remain up for use as trunks. All planned links start at MTU 1500.
 - Static addressing requires a canonical usable IPv4 host/prefix, 1..32,
@@ -1053,8 +1053,10 @@ The wizard then reviews every listed interface:
   parent/ID pairs and cycles are rejected.
 - Review the full JSON summary and starter firewall warning; only explicit
   `yes` authorizes network takeover. Empty confirmation, `no` and EOF cancel.
-  Field errors are prompted again; invalid combinations restart role/address
-  review. Dependencies and release downloads occur before the wizard, but
+  Field errors are prompted again; invalid combinations retain all selections.
+  Choose one listed interface to edit (its previous answers become defaults),
+  or leave the edit selection empty to correct only management. Dependencies
+  and release downloads occur before the wizard, but
   AppArmor/service/network configuration waits until approval.
 
 Example single-port topology (all names/addresses synthetic):
@@ -1105,8 +1107,13 @@ each existing VLAN's name/parent/ID. Use the actual name (`lan50`, not
 the imported baseline. New names must not collide with any live link. Unsupported
 existing VLAN parents require console correction before installation. Dynamic
 DHCP subnet conflicts and reachability cannot be established by static validation.
-DHCP uses the normal in-process worker on Ethernet or VLAN; installer WAN route
-metric is 100 and LAN-client metric is 600, with other DHCP options defaulted.
+DHCP uses the normal in-process worker on Ethernet or VLAN. WAN default routes,
+whether static or DHCP, use metrics 100, 200, ... in WAN plan order (ignoring
+LANs/unassigned trunks). Lower metrics are preferred; no health-based failover
+or load balancing is configured. LAN DHCP clients use metric 600 but
+`use_default_route:false`, preventing a LAN router from overriding WAN preference.
+Other DHCP options are defaulted. Multiple static WANs require distinct,
+nonoverlapping subnets just like other static interfaces.
 No WAN lease or successful internet probe is required to commit.
 
 The plan replaces imported addresses, routes, DNS and firewall, preserving captured
@@ -1115,10 +1122,10 @@ kernel ownership and system/software metadata. Other imported Ethernet links
 unaddressed; omitted imported virtual topology is removed from desired state.
 The starter input policy trusts **all LANs**, not only the management LAN;
 HTTP binds only to the management IPv4 on port 8080, SSH stays localhost:2222.
-Forwarding allows new traffic only from each LAN out the selected WAN; other
+Forwarding allows new traffic only from each LAN out any selected WAN; other
 new forwarding, including between LANs, is dropped. WAN input permits only
 DHCP UDP/68 when configured; loopback and established/related replies remain
-implicit. `allow_all_icmp` is false. IPv4 masquerade uses static LAN subnets;
+implicit. `allow_all_icmp` is false. IPv4 masquerade on every WAN uses static LAN subnets;
 if a LAN uses DHCP, its subnet is unknown so masquerade has no source filter,
 with ingress/egress forwarding policy still enforced. No DHCP/DNS server,
 IPv6 setup, multi-WAN failover, Wi-Fi association, bridge, bond or PPPoE wizard

@@ -904,7 +904,7 @@ main() {
             'Walks through every Ethernet port and VLAN: roles, DHCP/static IPv4, WAN gateway/DNS.' \
             'Create VLANs with explicit parent/ID, including shared WAN/LAN trunks.' \
             'Select a private static management LAN; review and confirm before network takeover.' \
-            'Exactly one WAN; multiple trusted LANs; IPv6 configured later in the controller.' \
+            'One or more WANs (listed-order preference); multiple trusted LANs; IPv6 configured later.' \
             '  --network-plan FILE  Use a reviewed JSON network plan instead of the wizard' \
             '  --yes                Approve that supplied plan without a confirmation prompt' \
             '' \

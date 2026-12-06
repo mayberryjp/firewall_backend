@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed
+
+- Support multiple installer WANs with distinct static/DHCP default-route metrics
+  in plan order and LAN forwarding/masquerade on every WAN. Disable LAN DHCP
+  default routes so they cannot override WAN preference. Retain wizard answers
+  after invalid combinations and allow targeted interface/management correction
+  instead of restarting setup. Additive WAN support and installer policy fix;
+  no health-based failover or load balancing. Next automatic calendar version.
+  [Optional frontend guidance 2026-12-07-01](docs/frontend-handoffs/2026-12-07.md#2026-12-07-01-multiple-installer-wans-and-targeted-corrections).
+
 ### Changed
 
 - Send each firewall-drop pattern's first occurrence immediately and buffer

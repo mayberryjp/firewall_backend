@@ -1472,11 +1472,15 @@ the same release tag. Downloads use verified HTTPS; Ubuntu release assets are
 unsigned, unlike `.ncpkg` packages. Missing or invalid releases fail explicitly.
 No WAN is selected silently. Review every physical Ethernet port and existing
 802.1Q VLAN; create additional VLANs by name, parent and ID (1..4094), including
-tagged WAN/LAN on a single shared trunk and nested VLANs. Choose exactly one WAN
+tagged WAN/LAN on a single shared trunk and nested VLANs. Choose one or more WANs
 and one or more trusted LANs. Each assigned link uses DHCPv4 or static IPv4;
 unassigned ports have no IP and can serve as VLAN parents. Static WAN requires
 an on-link gateway and DNS servers. Select a private static management LAN,
-then review the complete plan and explicitly confirm. EOF or declining cancels.
+then review the complete plan and explicitly confirm. WAN default routes use
+metrics 100, 200, ... in plan order; LAN DHCP clients do not install default
+routes. Every LAN can forward/NAT through every WAN; this is not health-based
+failover or load balancing. Invalid combinations retain selections and allow
+editing one interface or just management. EOF or declining cancels.
 For unattended use supply `--network-plan FILE --yes`; the old installer
 `--wan`/`--lan`/`--lan-address` flags are not accepted. See the
 [plan schema and example](docs/BUILD_AND_INSTALL.md#installer-network-plan).
