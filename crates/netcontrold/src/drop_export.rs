@@ -10,7 +10,7 @@ use reqwest::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     fs::{self, File},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -21,6 +21,109 @@ use tokio::{sync::watch, time::Instant};
 use zeroize::Zeroizing;
 
 const DNS_CACHE_LIFETIME: Duration = Duration::from_secs(60 * 60);
+const DROP_BUFFER_WINDOW: Duration = Duration::from_secs(60 * 60);
+const DELIVERY_QUEUE_LIMIT: usize = 360_000;
+const REQUEST_BYTES_LIMIT: usize = 2 * 1024 * 1024;
+const PAYLOAD_PREFIX: &[u8] = b"{\"schema_version\":1,\"events\":[";
+const PAYLOAD_SUFFIX: &[u8] = b"]}";
+
+struct PendingEvent {
+    body: Vec<u8>,
+    window: Option<u64>,
+}
+
+struct DropQueue {
+    known: HashSet<String>,
+    ready: VecDeque<PendingEvent>,
+    buffered: VecDeque<PendingEvent>,
+    started: Instant,
+}
+
+impl DropQueue {
+    fn new() -> Self {
+        Self {
+            known: HashSet::new(),
+            ready: VecDeque::new(),
+            buffered: VecDeque::new(),
+            started: Instant::now(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ready.len() + self.buffered.len()
+    }
+
+    fn window(&self) -> u64 {
+        self.started.elapsed().as_secs() / DROP_BUFFER_WINDOW.as_secs()
+    }
+
+    fn release_completed(&mut self) {
+        let window = self.window();
+        while self
+            .buffered
+            .front()
+            .is_some_and(|event| event.window.is_some_and(|previous| previous < window))
+        {
+            self.ready.push_back(self.buffered.pop_front().unwrap());
+        }
+    }
+
+    fn push(&mut self, event: Value) -> Result<bool> {
+        if self.len() == DELIVERY_QUEUE_LIMIT {
+            return Ok(false);
+        }
+        let body = serde_json::to_vec(&event)?;
+        ensure!(
+            body.len() + PAYLOAD_PREFIX.len() + PAYLOAD_SUFFIX.len() <= REQUEST_BYTES_LIMIT,
+            "firewall drop event exceeds the 2 MiB request limit"
+        );
+        let mut pattern = event;
+        let object = pattern
+            .as_object_mut()
+            .context("drop event is not an object")?;
+        object.remove("event_id");
+        object.remove("timestamp");
+        object.remove("packet_bytes");
+        pattern["source"]
+            .as_object_mut()
+            .context("drop event source is not an object")?
+            .remove("port");
+        let key = serde_json::to_string(&pattern)?;
+        let first = self.known.insert(key);
+        let event = PendingEvent {
+            body,
+            window: (!first).then(|| self.window()),
+        };
+        if first {
+            self.ready.push_back(event);
+        } else {
+            self.buffered.push_back(event);
+        }
+        Ok(true)
+    }
+
+    fn payload(&self, limit: usize) -> (usize, Vec<u8>) {
+        let mut payload = PAYLOAD_PREFIX.to_vec();
+        let mut count = 0;
+        let window = self.ready.front().and_then(|event| event.window);
+        for event in self.ready.iter().take(limit) {
+            let separator = usize::from(count > 0);
+            if event.window != window
+                || payload.len() + separator + event.body.len() + PAYLOAD_SUFFIX.len()
+                    > REQUEST_BYTES_LIMIT
+            {
+                break;
+            }
+            if count > 0 {
+                payload.push(b',');
+            }
+            payload.extend_from_slice(&event.body);
+            count += 1;
+        }
+        payload.extend_from_slice(PAYLOAD_SUFFIX);
+        (count, payload)
+    }
+}
 
 struct SystemResolver;
 
@@ -173,6 +276,8 @@ impl Tokens {
 struct Status {
     state: &'static str,
     queued: usize,
+    buffered: usize,
+    known_patterns: usize,
     delivered: u64,
     failed_attempts: u64,
     discarded: u64,
@@ -234,8 +339,9 @@ impl Manager {
             .map_err(|_| anyhow::anyhow!("drop export status unavailable"))?;
         let mut value = serde_json::to_value(&*status)?;
         value["counters_scope"] = json!("daemon_session");
-        value["queue_limit"] = json!(DROP_EXPORT_QUEUE_LIMIT);
+        value["queue_limit"] = json!(DELIVERY_QUEUE_LIMIT);
         value["capture_queue_limit"] = json!(DROP_EXPORT_QUEUE_LIMIT);
+        value["buffer_window_seconds"] = json!(DROP_BUFFER_WINDOW.as_secs());
         value["durable"] = json!(false);
         value["process_state"] = json!(match status.state {
             "disabled" | "stopped" | "error" => status.state,
@@ -269,6 +375,8 @@ impl Manager {
             self.update(|status| {
                 status.state = "stopped";
                 status.queued = 0;
+                status.buffered = 0;
+                status.known_patterns = 0;
             })?;
         }
         result
@@ -292,7 +400,7 @@ impl Manager {
         let mut current: Option<DropExportConfig> = None;
         let mut capture_generation = None;
         let mut authorization = None;
-        let mut queue = VecDeque::new();
+        let mut queue = DropQueue::new();
         let mut generations = Generations::default();
         let mut limit = 500;
         let mut blocked = false;
@@ -319,6 +427,8 @@ impl Manager {
                 self.update(|status| {
                     status.discarded = status.discarded.saturating_add(queue.len() as u64);
                     status.queued = 0;
+                    status.buffered = 0;
+                    status.known_patterns = 0;
                     status.state = if config.is_some() {
                         "ready"
                     } else {
@@ -327,7 +437,7 @@ impl Manager {
                     status.error = None;
                     status.capture_error = None;
                 })?;
-                queue.clear();
+                queue = DropQueue::new();
                 authorization = if let Some(config) = &config {
                     let token = self
                         .tokens
@@ -349,12 +459,11 @@ impl Manager {
             }
             let Some(config) = &current else { continue };
             {
-                let capacity = (DROP_EXPORT_QUEUE_LIMIT - queue.len()).min(500);
                 let batch = self
                     .engine
                     .lock()
                     .map_err(|_| anyhow::anyhow!("engine unavailable"))?
-                    .take_drop_exports(config, capacity);
+                    .take_drop_exports(config, 500);
                 match batch {
                     Ok(batch) => {
                         if capture_generation
@@ -366,7 +475,7 @@ impl Manager {
                                 status.error = None;
                                 status.state = "ready";
                             })?;
-                            queue.clear();
+                            queue = DropQueue::new();
                             blocked = false;
                             limit = 500;
                             backoff = 1;
@@ -378,10 +487,19 @@ impl Manager {
                             .trim()
                             .to_owned();
                         ensure!(!hostname.is_empty(), "exporting hostname is empty");
+                        let mut discarded = 0u64;
                         for record in batch.records {
-                            queue.push_back(generations.event(&record, &hostname)?);
+                            if !queue.push(generations.event(&record, &hostname)?)? {
+                                discarded += 1;
+                            }
                         }
                         self.update(|status| {
+                            if discarded > 0 {
+                                if status.queued < DELIVERY_QUEUE_LIMIT {
+                                    tracing::warn!("firewall drop export memory queue full; discarding new events");
+                                }
+                                status.discarded = status.discarded.saturating_add(discarded);
+                            }
                             status.capture_discarded = batch.discarded_records;
                             status.capture_error = None;
                             if status.state == "capture_unavailable" {
@@ -407,15 +525,16 @@ impl Manager {
                     }
                 }
             }
+            queue.release_completed();
             self.update(|status| {
                 status.queued = queue.len();
+                status.buffered = queue.buffered.len();
+                status.known_patterns = queue.known.len();
             })?;
-            if blocked || queue.is_empty() || Instant::now() < retry_at {
+            if blocked || queue.ready.is_empty() || Instant::now() < retry_at {
                 continue;
             }
-            let count = queue.len().min(limit);
-            let payload =
-                json!({"schema_version":1,"events":queue.iter().take(count).collect::<Vec<_>>()});
+            let (count, payload) = queue.payload(limit);
             let header = authorization
                 .as_ref()
                 .context("drop export token unavailable")?
@@ -430,7 +549,7 @@ impl Manager {
             };
             match outcome {
                 Outcome::Accepted => {
-                    queue.drain(..count);
+                    queue.ready.drain(..count);
                     backoff = 1;
                     self.update(|status| {
                         if status.error.is_some() {
@@ -448,7 +567,7 @@ impl Manager {
                     })?;
                 }
                 Outcome::Split => {
-                    queue.pop_front();
+                    queue.ready.pop_front();
                     self.update(|status| {
                         status.discarded = status.discarded.saturating_add(1);
                         status.failed_attempts = status.failed_attempts.saturating_add(1);
@@ -579,12 +698,13 @@ async fn deliver(
     client: &Client,
     config: &DropExportConfig,
     authorization: HeaderValue,
-    payload: &Value,
+    payload: &[u8],
 ) -> Result<Outcome> {
     let response = match client
         .post(&config.url)
         .header(reqwest::header::AUTHORIZATION, authorization)
-        .json(payload)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload.to_vec())
         .send()
         .await
     {
@@ -750,6 +870,147 @@ mod tests {
         assert!(retry_after("invalid").is_none());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn drop_export_hour_windows_preserve_occurrences_and_relearn_on_restart() {
+        let mut queue = DropQueue::new();
+        let mut generations = Generations::default();
+        let mut record = record();
+        let first = generations.event(&record, "host").unwrap();
+        queue.push(first.clone()).unwrap();
+        record.source_port = Some(42001);
+        record.packet_length = 100;
+        record.timestamp_ms += 1000;
+        let repeat = generations.event(&record, "host").unwrap();
+        queue.push(repeat.clone()).unwrap();
+        let (count, body) = queue.payload(500);
+        assert_eq!(count, 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["events"],
+            json!([first])
+        );
+        queue.ready.drain(..count);
+        assert_eq!(queue.known.len(), 1);
+        assert_eq!(queue.buffered.len(), 1);
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        queue.release_completed();
+        assert!(queue.ready.is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        queue.release_completed();
+        let (_, first_hour) = queue.payload(500);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&first_hour).unwrap()["events"],
+            json!([repeat])
+        );
+        record.timestamp_ms += 3600000;
+        let next_hour = generations.event(&record, "host").unwrap();
+        queue.push(next_hour.clone()).unwrap();
+        assert_eq!(queue.known.len(), 1);
+        assert_eq!(queue.buffered.len(), 1);
+        // A failed previous-hour batch keeps its original bytes/IDs while the next hour collects.
+        assert_eq!(queue.payload(500).1, first_hour);
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        queue.release_completed();
+        assert_eq!(queue.payload(500), (1, first_hour));
+        queue.ready.pop_front();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&queue.payload(500).1).unwrap()["events"],
+            json!([next_hour])
+        );
+        queue.ready.pop_front();
+        assert!(queue.buffered.is_empty());
+        assert_eq!(queue.known.len(), 1);
+
+        record.tcp_flags = Some(2);
+        queue
+            .push(generations.event(&record, "host").unwrap())
+            .unwrap();
+        assert_eq!(queue.ready.len(), 1);
+        assert_eq!(queue.known.len(), 2);
+        let mut restarted = DropQueue::new();
+        restarted
+            .push(generations.event(&record, "host").unwrap())
+            .unwrap();
+        assert_eq!(restarted.ready.len(), 1);
+        assert!(restarted.buffered.is_empty());
+    }
+
+    #[test]
+    fn drop_export_exact_request_limits_and_memory_capacity() {
+        let mut queue = DropQueue::new();
+        let event = Generations::default().event(&record(), "host").unwrap();
+        let mut maximum = event.clone();
+        let available = REQUEST_BYTES_LIMIT - PAYLOAD_PREFIX.len() - PAYLOAD_SUFFIX.len();
+        let base = serde_json::to_vec(&maximum).unwrap().len();
+        maximum["padding"] = json!("");
+        let overhead = serde_json::to_vec(&maximum).unwrap().len() - base;
+        maximum["padding"] = json!("x".repeat(available - base - overhead));
+        queue.push(maximum.clone()).unwrap();
+        queue.push(event.clone()).unwrap();
+        let (count, body) = queue.payload(500);
+        assert_eq!(count, 1);
+        assert_eq!(body.len(), 2 * 1024 * 1024);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["events"][0],
+            maximum
+        );
+        maximum["padding"] = json!(format!("{}x", maximum["padding"].as_str().unwrap()));
+        assert!(
+            queue
+                .push(maximum)
+                .unwrap_err()
+                .to_string()
+                .contains("2 MiB")
+        );
+
+        let mut queue = DropQueue::new();
+        let mut pair = Vec::new();
+        for (port, size) in [(443, available / 2), (444, available - available / 2 - 1)] {
+            let mut next = event.clone();
+            next["destination"]["port"] = json!(port);
+            next["padding"] = json!("");
+            let base = serde_json::to_vec(&next).unwrap().len();
+            next["padding"] = json!("x".repeat(size - base));
+            pair.push(next.clone());
+            queue.push(next).unwrap();
+        }
+        queue.push(event.clone()).unwrap();
+        let (count, body) = queue.payload(500);
+        assert_eq!(count, 2);
+        assert_eq!(body.len(), 2 * 1024 * 1024);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["events"],
+            json!(pair)
+        );
+
+        let mut queue = DropQueue::new();
+        for port in 0..501u16 {
+            let mut next = event.clone();
+            next["destination"]["port"] = json!(port);
+            queue.push(next).unwrap();
+        }
+        let (count, body) = queue.payload(500);
+        assert_eq!(count, 500);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            500
+        );
+        queue.ready.drain(..count);
+        assert_eq!(queue.payload(500).0, 1);
+        queue.ready.clear();
+        let encoded = serde_json::to_vec(&event).unwrap();
+        for _ in 0..360_000 {
+            queue.buffered.push_back(PendingEvent {
+                body: encoded.clone(),
+                window: Some(0),
+            });
+        }
+        assert!(!queue.push(event).unwrap());
+        assert_eq!(queue.len(), 360_000);
+    }
+
     struct Fake {
         simulator: Simulator,
         drops: Arc<Mutex<VecDeque<DenyRecord>>>,
@@ -897,7 +1158,7 @@ mod tests {
                     &client,
                     &config,
                     HeaderValue::from_static("Bearer synthetic-token"),
-                    &json!({"schema_version":1,"events":[]}),
+                    &serde_json::to_vec(&json!({"schema_version":1,"events":[]})).unwrap(),
                 ),
             )
             .await
@@ -931,7 +1192,7 @@ mod tests {
                 &client,
                 &config,
                 HeaderValue::from_static("Bearer synthetic-token"),
-                &payload,
+                &serde_json::to_vec(&payload).unwrap(),
             )
             .await
             .unwrap();
@@ -955,13 +1216,101 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn drop_export_worker_sends_first_now_and_repeats_after_one_hour() {
+        let directory = tempfile::tempdir().unwrap();
+        let drops = Arc::new(Mutex::new(VecDeque::from(vec![record()])));
+        let engine = Arc::new(Mutex::new(
+            Engine::open(
+                &directory.path().join("state"),
+                Box::new(Fake {
+                    simulator: Simulator::new(),
+                    drops: drops.clone(),
+                    generation: 0,
+                }),
+            )
+            .unwrap(),
+        ));
+        let manager =
+            Manager::open(&directory.path().join("tokens"), engine.clone(), true).unwrap();
+        let reference = manager
+            .create_token(&mut engine.lock().unwrap(), "synthetic-token")
+            .unwrap();
+        let (url, mut requests, server) = receiver(vec![]).await;
+        configure(
+            &mut engine.lock().unwrap(),
+            Some(DropExportConfig {
+                url,
+                token_ref: reference,
+            }),
+        );
+        let (stop, receiver) = watch::channel(false);
+        let worker = tokio::spawn(manager.clone().run(receiver));
+        let first = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
+        let mut repeat = record();
+        repeat.timestamp_ms += 1234;
+        repeat.source_port = Some(42001);
+        drops.lock().unwrap().push_back(repeat);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.status().unwrap()["buffered"] != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.status().unwrap()["delivered"], 1);
+        assert!(requests.try_recv().is_err());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3598)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(requests.try_recv().is_err());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let hourly = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(hourly["events"].as_array().unwrap().len(), 1);
+        assert_ne!(
+            hourly["events"][0]["event_id"],
+            first["events"][0]["event_id"]
+        );
+        assert_eq!(
+            hourly["events"][0]["timestamp"],
+            "2026-12-02T09:00:01.357000000Z"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.status().unwrap()["queued"] != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.status().unwrap()["known_patterns"], 1);
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn drop_export_worker_retries_same_ids_splits_batches_and_stops() {
         let directory = tempfile::tempdir().unwrap();
-        let drops = Arc::new(Mutex::new(VecDeque::from(vec![
-            record(),
-            record(),
-            record(),
-        ])));
+        let drops = Arc::new(Mutex::new(VecDeque::from(
+            (0..3)
+                .map(|index| {
+                    let mut record = record();
+                    record.destination_port = Some(443 + index);
+                    record
+                })
+                .collect::<Vec<_>>(),
+        )));
         let engine = Arc::new(Mutex::new(
             Engine::open(
                 &directory.path().join("state"),
@@ -1088,7 +1437,9 @@ mod tests {
         })
         .await
         .unwrap();
-        drops.lock().unwrap().push_back(record());
+        let mut different = record();
+        different.destination_port = Some(444);
+        drops.lock().unwrap().push_back(different.clone());
         let interrupted = tokio::time::timeout(Duration::from_secs(2), requests.recv())
             .await
             .unwrap()
@@ -1097,7 +1448,8 @@ mod tests {
             let mut engine = engine.lock().unwrap();
             configure(&mut engine, None);
             configure(&mut engine, Some(second_config));
-            drops.lock().unwrap().push_back(record());
+            different.destination_port = Some(445);
+            drops.lock().unwrap().push_back(different);
         }
         let resumed = tokio::time::timeout(Duration::from_secs(2), requests.recv())
             .await
@@ -1177,8 +1529,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(600)).await;
         let status = manager.status().unwrap();
         assert_eq!(status["state"], "blocked");
-        assert!(status["queued"].as_u64().unwrap() <= DROP_EXPORT_QUEUE_LIMIT as u64);
-        assert!(!drops.lock().unwrap().is_empty());
+        assert_eq!(status["queued"], 4501);
+        assert_eq!(status["buffered"], 4500);
+        assert_eq!(status["known_patterns"], 1);
+        assert_eq!(status["queue_limit"], 360_000);
+        assert!(drops.lock().unwrap().is_empty());
         assert!(requests.try_recv().is_err());
         stop.send(true).unwrap();
         worker.await.unwrap().unwrap();

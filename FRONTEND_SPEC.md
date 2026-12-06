@@ -7141,7 +7141,8 @@ local drop capture or changing firewall verdicts.
 The daemon sends `POST` to the configured URL with
 `Content-Type: application/json` and `Authorization: Bearer <private token>`.
 Requests contain exactly `{"schema_version":1,"events":[...]}`; `events` is
-nonempty, at most 500 entries. A synthetic event:
+nonempty, at most 500 entries and **2 MiB (2,097,152 bytes)** of complete
+serialized UTF-8 JSON, including the envelope and separators. A synthetic event:
 
 ```json
 {"event_id":"ea39c6c0-7de7-47cb-b8d7-258978501edf","timestamp":"2026-12-02T09:00:00.123000000Z","hostname":"firewall-01","interface":"lan0","action":"DROP","direction":"ingress","ip_version":4,"source":{"ip":"192.0.2.2","port":42000},"destination":{"ip":"198.51.100.9","port":443},"protocol":6,"tcp_flags":["SYN"],"packet_bytes":60,"rule_id":"generation:1/rule:2","policy_generation":1,"reason":"rule-deny"}
@@ -7183,6 +7184,28 @@ No accepted packets, general logs, packet payloads or past-history replay.
 
 Delivery/lifecycle:
 
+- Queue the first occurrence of each known-pattern identity immediately (normal
+  capture polling/request/retry delays still apply). Identity comprises hostname,
+  ingress interface, source/destination IPs, destination port, protocol, TCP flags,
+  rule ID, policy generation and reason; source port and packet size do not
+  distinguish patterns. Actual event source ports/packet sizes remain unchanged.
+- Retain each subsequent occurrence with its own UUID/original capture timestamp,
+  not a synthesized count event. Maintain a separate known-pattern set and repeat
+  buffer. Every 3600 seconds from exporter activation, release only repeats
+  observed during the completed window; do not resend lifetime totals or include
+  current-window repeats. Empty windows produce no request. Split completed
+  windows into <=500-event/2-MiB requests without mixing windows or immediate
+  first occurrences into their batches.
+- Successful acknowledgment removes the uploaded occurrences, not the known
+  pattern. Failed completed-window batches remain pending separately from new
+  repeats and retry with the same IDs/timestamps; outages may delay older windows.
+  Exporter restart, destination/token changes or capture-generation resets clear
+  known patterns and pending memory, then start a fresh 60-minute window.
+- Supplied external receiver contract: ignore duplicate UUIDs; compute pattern
+  counts and first/last-seen from original event timestamps. **Live drops follows
+  arrival order**, so hourly-buffered events appear on upload. Retention is
+  **30 days from receipt**, not event time. Netcontrol implements the sender,
+  not the external receiver's deduplication, views or retention.
 - Only `204` acknowledges the entire batch. Response bodies are not consumed or
   logged. `400`, `401`, `403`, other unexpected statuses (including `200` and
   redirects) block delivery until configuration changes or the `drop-export`
@@ -7208,12 +7231,19 @@ Delivery/lifecycle:
   DNS changes and DNS-failure recovery can wait up to 60 minutes plus delivery
   retry; restarting the exporter clears its in-memory DNS cache. Literal-IP
   destinations do not need DNS. No client/schema changes are needed.
-- Capture and delivery each have separate bounded **4096-event memory queues**.
+- Capture has a **4096-event** queue; delivery has a separate combined
+  **360,000-event** limit across immediate, completed-window/retry and current
+  repeat buffers (one hour at the maximum 100/s capture rate, not an outage
+  guarantee). Events are serialized individually in memory rather than retained
+  as JSON trees. The known-pattern set grows with distinct identities until
+  reset; this event-count limit is not a total process-byte budget.
   Full capture queues discard newest export copies, while local history still
-  records admitted drops. The delivery worker stops draining at capacity.
+  records admitted drops. At delivery capacity the worker continues draining,
+  counts/discards new events and logs overflow without evicting pending retries.
+  An individual event exceeding the request limit fails the exporter explicitly.
   There is no durable export spool, restart replay or exactly-once guarantee.
 - Export config changes (including token rotation/removal/rollback) clear both
-  queues rather than send old events to a new destination. In-flight requests
+  queues and known patterns rather than send old events to a new destination. In-flight requests
   are canceled on configuration notifications/shutdown but may already have
   reached the old receiver. Unrelated configuration notifications may interrupt
   a request; retries retain the original UUIDs. Shutdown counts pending delivery
@@ -7224,14 +7254,16 @@ Delivery/lifecycle:
 unavailable-manager semantics apply. Fields:
 `state` (`disabled`, `ready`, `backoff`, `blocked`, `rejected`,
 `capture_unavailable`, `error`, `stopped`), `process_state`,
-`retrying:boolean`, `queued:integer`, `queue_limit:4096`,
+`retrying:boolean`, `queued:integer` (all pending delivery events),
+`buffered:integer` (current-window repeats not yet eligible),
+`known_patterns:integer`, `buffer_window_seconds:3600`, `queue_limit:360000`,
 `capture_queue_limit:4096`, `durable:false`,
 `delivered`, `failed_attempts`, `discarded`, `capture_discarded` (nonnegative
 integer counters scoped to this daemon session), `error:string|null` and
 `capture_error:string|null`. `capture_discarded` covers native queue overflow/
 config clearing; it is refreshed on drain, not a count of upstream NFLOG losses
 (see deny-log capture diagnostics). `discarded` covers delivery-queue
-reconfiguration/shutdown and rejected singletons. Restarts cannot report memory
+overflow, reconfiguration/shutdown and rejected singletons. Restarts cannot report memory
 lost before the restart. Errors use safe status/transport text, not tokens or
 arbitrary receiver bodies. Existing process health includes `drop_export`;
 `POST /api/v1/processes/restart` accepts `target:"drop-export"` with existing
@@ -7241,7 +7273,9 @@ Frontend: add a dedicated **HTTP drop export** destination/token form, upload
 token without retaining it in shared drafts/storage, preserve the returned
 reference in full candidates, require enabled drop capture, show delivery/
 queue/loss status and plaintext-HTTP warning, and explain host-centric event
-mapping and best-effort memory-only delivery. Backend must precede UI rollout;
+mapping, immediate-first/hourly-repeat scheduling, arrival-order Live drops,
+original-timestamp pattern counts and best-effort memory-only delivery.
+Backend must precede UI rollout;
 receiver deployment/credentials/routing/TLS are operator prerequisites.
 See [required handoff 2026-12-02-01](docs/frontend-handoffs/2026-12-02.md#2026-12-02-01-http-firewall-drop-export).
 

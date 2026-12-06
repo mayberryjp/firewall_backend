@@ -494,9 +494,24 @@ through the usual confirmed transaction; first upload the token using
 destination or set it to null to disable export. Capture must remain enabled
 while a destination exists. General syslog is unaffected and receives no drops.
 All captured categories are exported, including broadcasts and TCP closures,
-subject to the existing capture rate/loss bounds. Delivery uses bounded memory
-queues, not a durable spool or history replay; outages, overflow, destination
-changes and restart can lose events. The receiver must deduplicate UUIDs.
+subject to the existing capture rate/loss bounds. A pattern's first occurrence
+is queued immediately; repeats retain individual UUIDs/original timestamps in
+memory until the end of each 60-minute exporter-relative window. Pattern identity
+includes hostname, ingress interface, IPs, destination port, protocol, TCP flags
+and rule/generation/reason, but excludes source port and packet size. Known
+patterns are relearned on restart or export reconfiguration, not each hour.
+Requests contain at most 500 events and 2 MiB of serialized JSON. Completed-hour
+batches never include current-hour repeats or another hour's events; successful
+uploads remove only those occurrences, while failed batches retain their IDs.
+TCP exports include named flags; non-TCP exports omit them.
+Delivery holds up to 360,000 pending events, separate from the 4096-event capture
+queue; new events are discarded/counted when full. The known-pattern set grows
+with distinct patterns until reset. There is no durable spool or history replay;
+outages, overflow, destination changes and restart can lose events. The receiver
+must deduplicate UUIDs, calculate pattern counts/times from original timestamps,
+show Live drops in receipt order, and retain events for 30 days from receipt.
+Those receiver behaviors are the supplied external contract, not implemented
+by Netcontrol.
 Collector hostname lookups are cached for 60 minutes, including failed/empty
 answers, independently of HTTP connection reuse. Reconnecting for each batch
 does not repeat A/AAAA lookups; a new connection after expiry refreshes the

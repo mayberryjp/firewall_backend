@@ -4,6 +4,17 @@
 
 ### Changed
 
+- Send each firewall-drop pattern's first occurrence immediately and buffer
+  subsequent individual UUID/timestamp events in exporter-relative 60-minute
+  windows. Exclude source port/packet size from pattern identity; retain known
+  patterns until restart/reconfiguration. Limit complete JSON requests to 500
+  events/2 MiB without mixing hourly windows; retain failed windows for stable-ID
+  retry and remove acknowledged occurrences only. Raise pending delivery capacity
+  to 360,000 events, count/log newest overflow, and expose buffered/known-pattern
+  status. Changed delivery contract, additive status fields; next automatic
+  calendar version.
+  [Required frontend guidance 2026-12-06-01](docs/frontend-handoffs/2026-12-06.md#2026-12-06-01-immediate-first-and-hourly-repeat-drops).
+
 - Replace the unbounded transaction-list archive with cursor-paginated metadata
   summaries and server-side status/metadata search. Add active/known-ID status
   reads and a five-field vnStat reporting projection without serializing traffic
