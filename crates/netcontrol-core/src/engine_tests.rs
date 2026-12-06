@@ -6118,6 +6118,7 @@ fn drop_export_authorization_private_reference_persistence_and_rollback() {
     let export = crate::DropExportConfig {
         url: "https://collector.example/v1/firewall/drops".into(),
         token_ref: "b".repeat(32),
+        source_interface: None,
     };
     candidate.firewall.drop_export = Some(export.clone());
     assert_eq!(submit(&mut engine, candidate.clone()).status, 422);

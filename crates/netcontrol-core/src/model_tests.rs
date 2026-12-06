@@ -2395,6 +2395,7 @@ fn drop_export_requires_capture_and_valid_destination_and_reference() {
     config.firewall.drop_export = Some(crate::DropExportConfig {
         url: "https://collector.example/v1/firewall/drops".into(),
         token_ref: "a".repeat(32),
+        source_interface: None,
     });
     config.validate().unwrap();
     let encoded = config.operational_value().unwrap();
@@ -2423,6 +2424,53 @@ fn drop_export_requires_capture_and_valid_destination_and_reference() {
     ] {
         assert!(serde_json::from_value::<crate::DropExportConfig>(invalid).is_err());
     }
+}
+
+#[test]
+fn drop_export_source_interface_requires_valid_up_managed_interface() {
+    let mut config = candidate();
+    config.firewall.drop_export = Some(crate::DropExportConfig {
+        url: "https://collector.example/v1/firewall/drops".into(),
+        token_ref: "a".repeat(32),
+        source_interface: Some("lan0".into()),
+    });
+    config.validate().unwrap();
+    let encoded = config.operational_value().unwrap();
+    assert_eq!(serde_json::from_value::<Config>(encoded).unwrap(), config);
+    config.interfaces[0].up = false;
+    assert!(config.validate().is_err());
+    config.interfaces[0].up = true;
+    for source in ["", "missing0", "lo", "../lan0", "interface-too-long"] {
+        config
+            .firewall
+            .drop_export
+            .as_mut()
+            .unwrap()
+            .source_interface = Some(source.into());
+        assert!(config.validate().is_err(), "{source}");
+    }
+    config
+        .firewall
+        .drop_export
+        .as_mut()
+        .unwrap()
+        .source_interface = None;
+    config.validate().unwrap();
+    let export: crate::DropExportConfig = serde_json::from_value(json!({
+        "url":"https://collector.example/v1/firewall/drops",
+        "token_ref":"a".repeat(32),
+        "source_interface":null
+    }))
+    .unwrap();
+    assert_eq!(export.source_interface, None);
+    assert!(
+        serde_json::from_value::<crate::DropExportConfig>(json!({
+            "url":"https://collector.example/v1/firewall/drops",
+            "token_ref":"a".repeat(32),
+            "source_interface":42
+        }))
+        .is_err()
+    );
 }
 
 #[test]

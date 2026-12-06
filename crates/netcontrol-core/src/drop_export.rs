@@ -6,10 +6,18 @@ use serde::{Deserialize, Serialize};
 pub struct DropExportConfig {
     pub url: String,
     pub token_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_interface: Option<String>,
 }
 
 impl DropExportConfig {
     pub fn validate(&self, ipv6_enabled: bool) -> Result<()> {
+        if let Some(interface) = &self.source_interface {
+            ensure!(
+                crate::valid_interface_name(interface),
+                "invalid firewall drop export source interface"
+            );
+        }
         let url = url::Url::parse(&self.url)?;
         ensure!(
             self.url.len() <= 2048

@@ -188,6 +188,7 @@ fn drop_export_native_apply_rollback_restart_and_disable() -> Result<()> {
     let export = netcontrol_core::DropExportConfig {
         url: "http://192.0.2.2/v1/firewall/drops".into(),
         token_ref: "a".repeat(32),
+        source_interface: None,
     };
     exported.firewall.drop_export = Some(export.clone());
     let mut native = Native::open(fixture.options())?;

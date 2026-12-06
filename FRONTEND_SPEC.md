@@ -7100,11 +7100,33 @@ relabel historical packets using the current draft.
 #### HTTP firewall drop export
 
 Optional `config.firewall.drop_export` is absent/null when disabled, otherwise
-an object with **only** `url:string` and `token_ref:string`, both required.
+an object with required `url:string` and `token_ref:string`, and optional
+`source_interface:string|null`. No other fields are accepted.
 `url` is the full canonical HTTP(S) URL, max 2048 bytes, with a host and exact
 path `/v1/firewall/drops`; credentials, query and fragment are forbidden.
 IPv6 literals require `ipv6_enabled`. Explicit HTTP is allowed but transmits
 bearer credentials and drop metadata in plaintext; recommend HTTPS prominently.
+Omitted/null `source_interface` uses host routing and source-address selection.
+A nonnull value must name an up managed interface in the submitted configuration:
+1..15 ASCII letters/digits/underscore/hyphen/dot; `lo`, `.` and `..` are forbidden.
+Empty/invalid/unmanaged/down names fail configuration validation with `422`;
+wrong JSON types fail decoding with `400`. This includes managed WireGuard/VLAN
+interfaces; it is not restricted to LAN roles. Persist/preserve the field in
+full candidates and revisions.
+
+On Linux, nonnull `source_interface` binds HTTP(S) connection sockets to that
+device (SO_BINDTODEVICE); the kernel chooses an address and route on it. No
+fallback to another interface if the device disappears, lacks a usable route/
+address, or binding permissions are absent. Transport errors identify the
+selected interface in existing status/logs and retry with existing backoff.
+Binding requires Linux and the necessary socket capability (normally CAP_NET_RAW
+or the documented root daemon). System-resolver DNS queries are **not** bound by
+this option. The setting does not configure routes, NAT, WireGuard AllowedIPs,
+or a fixed source IP, nor prevent downstream NAT rewriting.
+Changing the source interface cancels in-flight delivery, clears pending
+events/known patterns and rebuilds the HTTP client/DNS cache like other export
+configuration changes; an already transmitted request may have reached the
+old path. No batch/event wire-format or status-field additions.
 No syslog transport, headers, priorities, general logs or audit messages are sent.
 This supersedes the proposed UDP drop-syslog feature; no UDP destination was added.
 
@@ -7271,13 +7293,16 @@ arbitrary receiver bodies. Existing process health includes `drop_export`;
 
 Frontend: add a dedicated **HTTP drop export** destination/token form, upload
 token without retaining it in shared drafts/storage, preserve the returned
-reference in full candidates, require enabled drop capture, show delivery/
+reference and optional source interface in full candidates, require enabled
+drop capture, offer automatic routing or an up managed interface, show delivery/
 queue/loss status and plaintext-HTTP warning, and explain host-centric event
 mapping, immediate-first/hourly-repeat scheduling, arrival-order Live drops,
 original-timestamp pattern counts and best-effort memory-only delivery.
 Backend must precede UI rollout;
 receiver deployment/credentials/routing/TLS are operator prerequisites.
 See [required handoff 2026-12-02-01](docs/frontend-handoffs/2026-12-02.md#2026-12-02-01-http-firewall-drop-export).
+Source-interface selection is covered by
+[required handoff 2026-12-06-02](docs/frontend-handoffs/2026-12-06.md#2026-12-06-02-firewall-drop-export-source-interface).
 
 #### Firewall deny log
 
@@ -9144,7 +9169,7 @@ type FilterProtocol = "" | "tcp" | "udp" | "icmp" | "icmpv6";
 interface Firewall {
   rpf_mode: "disabled" | "loose" | "strict"; // Default disabled; null is invalid.
   drop_logging_enabled: boolean; // Omitted input defaults to true; null is invalid.
-  drop_export?: { url: string; token_ref: string } | null; // Requires enabled capture.
+  drop_export?: { url: string; token_ref: string; source_interface?: string | null } | null; // Requires enabled capture; selected interface must be managed and up.
   allow_all_icmp: boolean; // Omitted input defaults to true; null is invalid.
   policy: "accept" | "drop";
   rules: Array<RuleSource & {

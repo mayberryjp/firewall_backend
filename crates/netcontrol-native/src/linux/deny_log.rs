@@ -1145,6 +1145,7 @@ mod tests {
         let config = netcontrol_core::DropExportConfig {
             url: "http://127.0.0.1/v1/firewall/drops".into(),
             token_ref: "a".repeat(32),
+            source_interface: None,
         };
         monitor.configure_export(Some(config.clone()))?;
         {
@@ -1343,6 +1344,7 @@ mod tests {
             let export = netcontrol_core::DropExportConfig {
                 url: "http://192.0.2.2/v1/firewall/drops".into(),
                 token_ref: "a".repeat(32),
+                source_interface: None,
             };
             monitor.configure_export(Some(export.clone()))?;
             monitor.configure(true)?;

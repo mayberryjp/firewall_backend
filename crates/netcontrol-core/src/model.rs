@@ -1152,6 +1152,14 @@ impl Config {
                 "firewall drop export requires drop_logging_enabled"
             );
             export.validate(self.ipv6_enabled)?;
+            if let Some(source) = &export.source_interface {
+                ensure!(
+                    self.interfaces
+                        .iter()
+                        .any(|interface| interface.name == *source && interface.up),
+                    "firewall drop export requires an up managed source interface"
+                );
+            }
         }
         self.sando.validate()?;
         self.bgp.validate(self)?;

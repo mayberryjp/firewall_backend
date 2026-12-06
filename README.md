@@ -493,6 +493,13 @@ through the usual confirmed transaction; first upload the token using
 `POST /api/v1/services/drop-export/tokens` (`firewall.write`). Remove the
 destination or set it to null to disable export. Capture must remain enabled
 while a destination exists. General syslog is unaffected and receives no drops.
+Optionally add `"source_interface":"tun_wg0"` to bind uploads to an up managed
+interface, including WireGuard; omitted/null uses automatic host routing.
+The selected device must have a usable route/address to the collector. Uploads
+fail/retry rather than fall back to WAN if it is unavailable. This binds HTTP
+sockets, not system DNS lookups, and does not override downstream NAT. Source
+changes clear pending export memory and rebuild the client. See the
+[source-interface contract](FRONTEND_SPEC.md#http-firewall-drop-export).
 All captured categories are exported, including broadcasts and TCP closures,
 subject to the existing capture rate/loss bounds. A pattern's first occurrence
 is queued immediately; repeats retain individual UUIDs/original timestamps in

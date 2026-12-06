@@ -36,6 +36,13 @@
 
 ### Added
 
+- Add optional `firewall.drop_export.source_interface` to bind HTTP(S) drop
+  uploads to an up managed Linux interface without routing fallback. Validate
+  names/references, expose selected-interface transport failures, and rebuild
+  the client/clear pending memory on source changes. System DNS remains unbound.
+  Additive configuration contract; next automatic calendar version.
+  [Required frontend selector 2026-12-06-02](docs/frontend-handoffs/2026-12-06.md#2026-12-06-02-firewall-drop-export-source-interface).
+
 - Add optional, dedicated HTTP JSON firewall-drop export with private bearer
   token references, UUID-stable retries, bounded memory queues, batch splitting,
   Retry-After/backoff, capture-enable validation and observable delivery/loss

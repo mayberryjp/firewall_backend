@@ -383,13 +383,7 @@ impl Manager {
     }
 
     async fn worker(&self, mut stop: watch::Receiver<bool>) -> Result<()> {
-        let client = Client::builder()
-            .no_proxy()
-            .dns_resolver(Arc::new(CollectorResolver::new(Arc::new(SystemResolver))))
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(10))
-            .build()?;
+        let mut client = None;
         let mut changes = self
             .engine
             .lock()
@@ -438,6 +432,7 @@ impl Manager {
                     status.capture_error = None;
                 })?;
                 queue = DropQueue::new();
+                client = config.as_ref().map(bound_client).transpose()?;
                 authorization = if let Some(config) = &config {
                     let token = self
                         .tokens
@@ -539,13 +534,16 @@ impl Manager {
                 .as_ref()
                 .context("drop export token unavailable")?
                 .clone();
+            let client = client
+                .as_ref()
+                .context("drop export HTTP client unavailable")?;
             let outcome = tokio::select! {
                 _ = stop.changed() => break,
                 result = changes.changed() => {
                     result.context("configuration notifications closed")?;
                     continue;
                 }
-                outcome = deliver(&client, config, header, &payload) => outcome?,
+                outcome = deliver(client, config, header, &payload) => outcome?,
             };
             match outcome {
                 Outcome::Accepted => {
@@ -612,6 +610,31 @@ impl Manager {
         })?;
         Ok(())
     }
+}
+
+fn bound_client(config: &DropExportConfig) -> Result<Client> {
+    let builder = Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(CollectorResolver::new(Arc::new(SystemResolver))))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(10));
+    let builder = if let Some(interface) = &config.source_interface {
+        #[cfg(target_os = "linux")]
+        {
+            builder.interface(interface)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = interface;
+            anyhow::bail!("firewall drop export source interface requires Linux host mode");
+        }
+    } else {
+        builder
+    };
+    builder
+        .build()
+        .context("initialize firewall drop export HTTP client")
 }
 
 #[derive(Default)]
@@ -710,7 +733,13 @@ async fn deliver(
     {
         Ok(response) => response,
         // Reqwest errors can include the configured URL; never log arbitrary remote text.
-        Err(_) => return Ok(Outcome::Retry(None, "drop export transport failed".into())),
+        Err(_) => {
+            let error = config.source_interface.as_ref().map_or_else(
+                || "drop export transport failed".into(),
+                |interface| format!("drop export transport failed on source interface {interface}"),
+            );
+            return Ok(Outcome::Retry(None, error));
+        }
     };
     let code = response.status().as_u16();
     Ok(match code {
@@ -1057,6 +1086,10 @@ mod tests {
     fn configure(engine: &mut Engine, config: Option<DropExportConfig>) {
         let mut candidate = engine.saved_configuration().clone();
         candidate.firewall.drop_export = config;
+        configure_candidate(engine, candidate);
+    }
+
+    fn configure_candidate(engine: &mut Engine, candidate: Config) {
         let body = serde_json::to_vec(&json!({"config":candidate,"base_revision":engine.committed_revision(),"confirm_timeout_seconds":30})).unwrap();
         let permissions = netcontrol_core::PERMISSIONS
             .iter()
@@ -1135,6 +1168,116 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn drop_export_interface_binding_delivers_and_never_falls_back() {
+        let (url, mut requests, server) = receiver(vec![]).await;
+        let mut config = DropExportConfig {
+            url,
+            token_ref: "a".repeat(32),
+            source_interface: Some("lo".into()),
+        };
+        let payload = br#"{"schema_version":1,"events":[]}"#;
+        let header = HeaderValue::from_static("Bearer synthetic-token");
+        assert!(matches!(
+            deliver(
+                &bound_client(&config).unwrap(),
+                &config,
+                header.clone(),
+                payload
+            )
+            .await
+            .unwrap(),
+            Outcome::Accepted
+        ));
+        requests.recv().await.unwrap();
+        config.source_interface = Some("drop-missing0".into());
+        assert!(matches!(
+            deliver(&bound_client(&config).unwrap(), &config, header, payload)
+                .await
+                .unwrap(),
+            Outcome::Retry(_, _)
+        ));
+        assert!(requests.try_recv().is_err());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn drop_export_source_change_rebuilds_client_and_clears_pending() {
+        let directory = tempfile::tempdir().unwrap();
+        let drops = Arc::new(Mutex::new(VecDeque::from(vec![record()])));
+        let engine = Arc::new(Mutex::new(
+            Engine::open(
+                &directory.path().join("state"),
+                Box::new(Fake {
+                    simulator: Simulator::new(),
+                    drops: drops.clone(),
+                    generation: 0,
+                }),
+            )
+            .unwrap(),
+        ));
+        let manager =
+            Manager::open(&directory.path().join("tokens"), engine.clone(), true).unwrap();
+        let reference = manager
+            .create_token(&mut engine.lock().unwrap(), "synthetic-source-token")
+            .unwrap();
+        let (url, mut requests, server) = receiver(vec![]).await;
+        let mut config = DropExportConfig {
+            url,
+            token_ref: reference,
+            source_interface: None,
+        };
+        {
+            let mut engine = engine.lock().unwrap();
+            let mut candidate = engine.saved_configuration().clone();
+            candidate.interfaces = serde_json::from_value(json!([{
+                "name":"drop-missing0","kind":"dummy","role":"lan",
+                "mtu":1500,"up":true,"addresses":["192.0.2.1/24"]
+            }]))
+            .unwrap();
+            candidate.firewall.drop_export = Some(config.clone());
+            configure_candidate(&mut engine, candidate);
+        }
+        let (stop, receiver) = watch::channel(false);
+        let worker = tokio::spawn(manager.clone().run(receiver));
+        tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        config.source_interface = Some("drop-missing0".into());
+        configure(&mut engine.lock().unwrap(), Some(config.clone()));
+        drops.lock().unwrap().push_back(record());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.status().unwrap()["failed_attempts"] == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.status().unwrap()["state"], "backoff");
+        assert!(requests.try_recv().is_err());
+        config.source_interface = None;
+        configure(&mut engine.lock().unwrap(), Some(config));
+        drops.lock().unwrap().push_back(record());
+        tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manager.status().unwrap()["discarded"].as_u64().unwrap() >= 1);
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(manager.status().unwrap()["state"], "stopped");
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn drop_export_dns_is_bounded_when_every_batch_needs_a_new_connection() {
         let (url, mut requests, server) = receiver(vec![]).await;
         let mut url = reqwest::Url::parse(&url).unwrap();
@@ -1150,6 +1293,7 @@ mod tests {
         let config = DropExportConfig {
             url: url.into(),
             token_ref: "a".repeat(32),
+            source_interface: None,
         };
         for _ in 0..64 {
             let outcome = tokio::time::timeout(
@@ -1180,6 +1324,7 @@ mod tests {
         let config = DropExportConfig {
             url,
             token_ref: "a".repeat(32),
+            source_interface: None,
         };
         let client = Client::builder()
             .no_proxy()
@@ -1241,6 +1386,7 @@ mod tests {
             Some(DropExportConfig {
                 url,
                 token_ref: reference,
+                source_interface: None,
             }),
         );
         let (stop, receiver) = watch::channel(false);
@@ -1333,6 +1479,7 @@ mod tests {
             Some(DropExportConfig {
                 url,
                 token_ref: reference,
+                source_interface: None,
             }),
         );
         let (stop, receiver) = watch::channel(false);
@@ -1399,6 +1546,7 @@ mod tests {
             Some(DropExportConfig {
                 url: url.clone(),
                 token_ref: first,
+                source_interface: None,
             }),
         );
         let (stop, receiver) = watch::channel(false);
@@ -1419,6 +1567,7 @@ mod tests {
         let second_config = DropExportConfig {
             url,
             token_ref: second,
+            source_interface: None,
         };
         configure(&mut engine.lock().unwrap(), Some(second_config.clone()));
         let new = tokio::time::timeout(Duration::from_secs(2), requests.recv())
@@ -1510,6 +1659,7 @@ mod tests {
             Some(DropExportConfig {
                 url,
                 token_ref: reference,
+                source_interface: None,
             }),
         );
         let (stop, receiver) = watch::channel(false);
