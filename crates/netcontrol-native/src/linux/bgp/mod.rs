@@ -1821,6 +1821,7 @@ mod tests {
         config.routes.push(netcontrol_core::Route {
             metadata: Default::default(),
             enabled: true,
+            health_monitor: None,
             destination: prefix.to_string(),
             gateway: String::new(),
             interface: "test0".into(),

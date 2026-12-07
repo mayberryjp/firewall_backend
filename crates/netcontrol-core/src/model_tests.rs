@@ -1364,6 +1364,7 @@ fn wireguard_keys_endpoints_and_allowed_ips() {
     let l = &mut c.interfaces[0];
     l.kind = "wireguard".into();
     l.wireguard = Some(WireGuard {
+        uplink_interface: None,
         key_ref: "lab-key".into(),
         listen_port: 51820,
         peers: vec![Peer {
@@ -1464,6 +1465,7 @@ fn wireguard_peer_enabled_defaults_true_and_disabled_peers_are_saved_but_not_ins
         persistent_keepalive_seconds: 25,
     };
     config.interfaces[0].wireguard = Some(WireGuard {
+        uplink_interface: None,
         key_ref: "lab-key".into(),
         listen_port: 51820,
         peers: vec![peer(1, "198.51.100.0/24"), peer(2, "203.0.113.0/24")],

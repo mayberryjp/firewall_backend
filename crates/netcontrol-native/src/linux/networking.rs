@@ -1621,6 +1621,9 @@ async fn check_policy_rules(handle: &Handle, allow_managed: bool) -> Result<()> 
             if allow_managed && (10000..=19999).contains(&priority) {
                 continue;
             }
+            if allow_managed && super::wireguard_uplink::owned_rule(&message) {
+                continue;
+            }
             let table = message
                 .attributes
                 .iter()
@@ -2428,10 +2431,18 @@ pub async fn reconcile(
             IpAddr::V6(ip) => request.v6().source_prefix(ip, length).execute().await?,
         }
     }
+    if before
+        .interfaces
+        .iter()
+        .chain(&after.interfaces)
+        .any(|link| super::wireguard_uplink::uplink(link).is_some())
+    {
+        super::wireguard_uplink::reconcile(handle, after).await?;
+    }
     Ok(())
 }
 
-async fn install_route(
+pub(super) async fn install_route(
     handle: &Handle,
     route: &Route,
     available: &[LinkMessage],

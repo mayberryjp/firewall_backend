@@ -46,6 +46,31 @@
 
 ### Added
 
+- Add optional WireGuard `uplink_interface` for fail-closed outer transport
+  pinning to a managed Ethernet/VLAN uplink. Use independent private routing,
+  DHCP/connected-route synchronization, WireGuard source-cache refresh and
+  preinstalled nftables egress enforcement; block alternate WAN egress through
+  outages and preserve binding across endpoint updates, restart and rollback.
+  Add runtime capability/status. Inner traffic and BGP routing are unchanged.
+  Additive contract; next automatic calendar version.
+  [Required frontend guidance 2026-12-08-02](docs/frontend-handoffs/2026-12-08.md#2026-12-08-02-wireguard-uplink-pinning).
+
+- Add opt-in `routes[].health_monitor`, independent marked IPv4/IPv6 recovery
+  probes, health-based route withdrawal and automatic restoration. Retain
+  degraded routes; suspend during warmup, stale/unavailable measurements and
+  held down health. Coordinate effective routes with DHCP and recover exact
+  ownership from a durable runtime ledger. Expose runtime capability and
+  per-route effective status without changing saved enablement or revisions.
+  Additive contract; next automatic calendar version. Withdrawal permits normal
+  WAN fallback, not VPN leak prevention.
+  [Required frontend guidance 2026-12-08-01](docs/frontend-handoffs/2026-12-08.md#2026-12-08-01-health-tracked-routes).
+
+- Document a proposed opt-in route-to-monitor association, independent pinned
+  recovery probes, failure withdrawal and automatic restoration. Initial
+  documentation-only investigation; superseded by the implementation above.
+  Interface pinning alone does not establish tunnel reachability.
+  [Design](docs/ROUTE_HEALTH_TRACKING_PROPOSAL.md).
+
 - Add optional `firewall.drop_export.source_interface` to bind HTTP(S) drop
   uploads to an up managed Linux interface without routing fallback. Validate
   names/references, expose selected-interface transport failures, and rebuild

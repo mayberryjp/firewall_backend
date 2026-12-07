@@ -34,6 +34,21 @@ pub struct GatewayProbe {
     worker: Worker,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayHealth {
+    Unknown,
+    Up,
+    Degraded,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GatewaySample {
+    pub health: GatewayHealth,
+    pub available: bool,
+    pub observed_at: std::time::Instant,
+}
+
 impl GatewayProbe {
     #[cfg(target_os = "linux")]
     pub fn start(
@@ -42,7 +57,7 @@ impl GatewayProbe {
         performance_log: netcontrol_core::PerformanceLog,
     ) -> Result<Self> {
         let mut config: config::Gateway = serde_json::from_value(value.clone())?;
-        config.routing_mark = (config.mode == "dhcp").then_some(config.routing_table);
+        config.routing_mark = Some(config.routing_table);
         let name = config.name.clone();
         let worker = Worker::start(
             format!("dhcp-gateway:{name}"),
@@ -55,6 +70,15 @@ impl GatewayProbe {
 
     pub fn snapshot(&self) -> Value {
         self.worker.snapshot()
+    }
+
+    pub fn sample(&self) -> Result<Option<GatewaySample>> {
+        Ok(*self
+            .worker
+            .context
+            .gateway_sample
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gateway measurement poisoned"))?)
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
@@ -432,7 +456,7 @@ impl Services {
             for m in c
                 .gateway_monitors
                 .iter()
-                .filter(|m| m.enabled && m.mode == "explicit")
+                .filter(|m| standalone_gateway(c, m))
             {
                 let config = m.clone();
                 let performance_log = self.performance_log.clone();
@@ -759,10 +783,19 @@ fn expected_workers(c: &Config) -> BTreeSet<String> {
     keys.extend(
         c.gateway_monitors
             .iter()
-            .filter(|m| m.enabled && m.mode == "explicit")
+            .filter(|m| standalone_gateway(c, m))
             .map(|m| format!("gateway:{}", m.name)),
     );
     keys
+}
+
+fn standalone_gateway(c: &Config, monitor: &config::Gateway) -> bool {
+    monitor.enabled
+        && monitor.mode == "explicit"
+        && !c
+            .routes
+            .iter()
+            .any(|route| route["health_monitor"] == monitor.name)
 }
 fn stringify_counts(value: &mut Value) {
     match value {

@@ -283,6 +283,12 @@ pub struct Interface {
 pub struct WireGuard {
     pub key_ref: String,
     pub listen_port: i64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub uplink_interface: Option<String>,
     #[serde(default)]
     pub peers: Vec<Peer>,
 }
@@ -394,12 +400,24 @@ pub struct Route {
     pub metadata: ObjectMetadata,
     #[serde(default = "yes")]
     pub enabled: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub health_monitor: Option<String>,
     pub destination: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub gateway: String,
     pub interface: String,
     pub table: i64,
     pub metric: i64,
+}
+
+fn present_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1301,6 +1319,17 @@ impl Config {
             }
             match (&l.wireguard, l.kind.as_str()) {
                 (Some(w), "wireguard") => {
+                    if let Some(uplink) = &w.uplink_interface {
+                        ensure!(
+                            valid_interface_name(uplink)
+                                && self.interfaces.iter().any(|candidate| {
+                                    candidate.name == *uplink
+                                        && matches!(candidate.kind.as_str(), "ethernet" | "vlan")
+                                        && (!l.up || candidate.up)
+                                }),
+                            "WireGuard uplink_interface requires a managed Ethernet/VLAN interface, up when the tunnel is up"
+                        );
+                    }
                     ensure!(
                         valid_name(&w.key_ref, 64, false) && (1..=65535).contains(&w.listen_port),
                         "invalid WireGuard key reference or listen port"
@@ -1463,6 +1492,73 @@ impl Config {
         );
         for r in &self.routes {
             let (a, _) = canonical_prefix(&r.destination, true)?;
+            if let Some(name) = &r.health_monitor {
+                let monitor = self
+                    .gateway_monitors
+                    .iter()
+                    .find(|monitor| &monitor.name == name)
+                    .context("route health_monitor must reference an existing gateway monitor")?;
+                ensure!(
+                    !name.is_empty() && !blackhole.targets(&r.interface),
+                    "route health_monitor cannot be empty or track a blackhole route"
+                );
+                ensure!(
+                    monitor.interface == r.interface
+                        && canonical_ip(&monitor.target)?.is_ipv4() == a.is_ipv4(),
+                    "route health monitor must use the same interface and address family"
+                );
+                ensure!(
+                    !r.enabled
+                        || (monitor.enabled
+                            && self
+                                .interfaces
+                                .iter()
+                                .any(|link| link.name == r.interface && link.up)),
+                    "enabled tracked route requires an enabled monitor and up configured interface"
+                );
+                ensure!(
+                    if monitor.mode == GatewayMode::Dhcp {
+                        r.gateway == "dhcp" || r.gateway.is_empty()
+                    } else {
+                        r.gateway == monitor.gateway
+                            || (r.gateway.is_empty() && monitor.gateway == monitor.target)
+                    },
+                    "route health monitor next hop must match the route"
+                );
+                if r.enabled && monitor.mode == GatewayMode::Explicit {
+                    let link = self
+                        .interfaces
+                        .iter()
+                        .find(|link| link.name == r.interface)
+                        .context("tracked interface missing")?;
+                    let source = canonical_ip(&monitor.source_address)?;
+                    let gateway = canonical_ip(&monitor.gateway)?;
+                    let on_link = link.addresses.iter().any(|prefix| {
+                        canonical_prefix(prefix, false).is_ok_and(|(address, bits)| {
+                            address == source
+                                && address.is_ipv4() == gateway.is_ipv4()
+                                && masked(address, bits) == masked(gateway, bits)
+                        })
+                    });
+                    ensure!(
+                        on_link
+                            || matches!(gateway, IpAddr::V6(ip) if ip.is_unicast_link_local())
+                            || link.kind == "wireguard",
+                        "tracked explicit monitor requires a directly reachable next hop"
+                    );
+                    if let Some(wireguard) = &link.wireguard {
+                        let target = canonical_ip(&monitor.target)?;
+                        ensure!(
+                            wireguard.peers.iter().any(|peer| peer.enabled
+                                && peer
+                                    .allowed_ips
+                                    .iter()
+                                    .any(|prefix| contains(prefix, target))),
+                            "tracked WireGuard monitor target requires an enabled peer AllowedIPs match"
+                        );
+                    }
+                }
+            }
             ensure!(
                 (names.contains(&r.interface) || blackhole.targets(&r.interface))
                     && (r.table == 254 || (10000..=19999).contains(&r.table))

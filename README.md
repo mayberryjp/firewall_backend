@@ -1315,6 +1315,32 @@ units, filesystem exclusions, rate calculations and frontend requirements.
 
 ### Routing scope
 
+To pin a WireGuard tunnel's **outer transport** to a physical/VLAN uplink, set
+`interfaces[].wireguard.uplink_interface`, for example `"wan1"`. Private routing
+uses only that uplink and nftables blocks other egress, including a competing
+WAN default. Unavailable uplink/address/next hop means disconnection, not WAN
+fallback. Recovery follows the selected path without a configuration change.
+DNS endpoint changes/roaming use the same binding; DNS queries themselves remain
+system-routed. Provide valid static/DHCP underlay routing; no new gateway is
+invented. See the [pinning contract](FRONTEND_SPEC.md#tunnel-uplink-pinning).
+This does not protect inner traffic or alter BGP-learned routes/AllowedIPs.
+
+Routes already select an output interface. Optionally set a route's
+`health_monitor` to a compatible gateway-monitor name to withdraw it when the
+path is down/unavailable and automatically restore it after healthy measurement.
+Independent, interface-bound marked probes keep testing recovery while the data
+route is absent. Warmup/stale measurements suspend the route; held degraded
+health retains it. Saved `enabled`, revisions and metrics never change for health
+events. Routes without the reference keep their ordinary static behavior.
+
+Withdrawal permits existing fallback routes, including an ordinary WAN default;
+this is **not VPN leak prevention**. Configure explicit firewall/drop policy for
+tunnel-only destinations. Tunnel endpoints still need independent underlay
+reachability; no endpoint route or AllowedIPs is generated, and endpoint recursion
+is not automatically validated. See the
+[current contract](FRONTEND_SPEC.md#health-tracked-routes) and
+[required frontend handoff](docs/frontend-handoffs/2026-12-08.md).
+
 User-configurable source-policy routing is unsupported. Omit `policy_rules`
 from configuration; it has no effect (a submitted `policy_rules` key is dropped
 and reported in `ignored_fields`). There is no
@@ -1332,8 +1358,9 @@ these internal rules affect all traffic from that exact source, not only probes.
 DHCPv4 monitors instead use `mode: "dhcp"`, interface and target without pinned
 source/gateway/table. They follow only that interface's active lease, wait with
 Unknown health before acquisition, and never fall back to another WAN. Private
-interface-scoped paths are runtime-owned, not editable routes. Explicit IPv4/IPv6
-monitors are unchanged. See the [monitor contract](FRONTEND_SPEC.md#612-gateway-health-and-rtt-variation).
+interface-scoped paths are runtime-owned, not editable routes. Tracked explicit
+IPv4/IPv6 monitors share that private-path allocator; other explicit monitors
+retain their normal path checks. See the [monitor contract](FRONTEND_SPEC.md#612-gateway-health-and-rtt-variation).
 Host appliance monitoring requires host-service and gateway-probe permission.
 The install and upgrade scripts enable both automatically through a managed
 systemd environment drop-in, preserving customized startup arguments. See

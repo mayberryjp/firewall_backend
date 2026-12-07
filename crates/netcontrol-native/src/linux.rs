@@ -35,6 +35,9 @@ mod firewall {
     pub fn apply(_: &Value, _: &[crate::model::Link]) -> Result<()> {
         bail!("native backend was built without nftables support")
     }
+    pub fn apply_transition(_: &Value, _: &[crate::model::Link], _: bool) -> Result<()> {
+        bail!("native backend was built without nftables support")
+    }
     pub fn remove_owned(_: &str) -> Result<()> {
         bail!("native backend was built without nftables support")
     }
@@ -75,6 +78,7 @@ mod nft_wire;
 mod offloads;
 mod panic_reboot;
 mod path_test;
+mod route_health;
 mod routes;
 mod rpf;
 mod rps;
@@ -87,6 +91,7 @@ mod takeover_legacy;
 mod takeover_processes;
 mod wireguard;
 mod wireguard_dns;
+mod wireguard_uplink;
 
 pub use networking::Parent;
 
@@ -387,6 +392,7 @@ impl Native {
             namespace.clone(),
             dhcp.state.clone(),
             services.performance_log(),
+            state.join("route-health.json"),
         );
         let mut native = Self {
             netcontrol_log: match netcontrol_log {
@@ -475,6 +481,7 @@ impl Native {
             adoption::handover_interfaces(&originals)
                 .context("restore managed-interface networkd handover before native recovery")?;
         }
+        native.dhcp_monitors.recover()?;
         native.recover()?;
         if let Some(config) = native.ownership()?.committed_config {
             let mode = serde_json::from_value::<Config>(config)?.firewall.rpf_mode;
@@ -856,6 +863,19 @@ impl Native {
                     rt.block_on(ipv6::restore_network(handle, &snapshot.unmanaged(&after)?))
                         .context("restore unmanaged IPv6 state before networking")?;
                 }
+            }
+            // Block reserved tunnel marks before devices or their uplinks change.
+            let had_pins = before
+                .interfaces
+                .iter()
+                .any(|link| wireguard_uplink::uplink(link).is_some());
+            if had_pins
+                || after
+                    .interfaces
+                    .iter()
+                    .any(|link| wireguard_uplink::uplink(link).is_some())
+            {
+                firewall::apply_transition(&after.firewall, &after.interfaces, had_pins)?;
             }
             rt.block_on(networking::reconcile(
                 handle, &before, &after, &parents, &keys, &originals,
@@ -1775,7 +1795,14 @@ impl Backend for Native {
             self.dhcp.retry(&value, interface)?;
             return Ok(json!({"state":"restart_requested","interface":interface}));
         }
-        if target == "dhcp-gateway-monitors" {
+        if target == "dhcp-gateway-monitors"
+            || target.strip_prefix("gateway:").is_some_and(|name| {
+                config
+                    .routes
+                    .iter()
+                    .any(|route| route.enabled && route.health_monitor.as_deref() == Some(name))
+            })
+        {
             self.dhcp_monitors.configure(&value)?;
             return self.gateway_statistics("/api/v1/statistics/gateways");
         }
@@ -2253,6 +2280,8 @@ impl Backend for Native {
             .push(bgp.clone());
         value["bgp"] = bgp;
         self.dhcp_monitors.merge(&mut value["gateway_monitors"])?;
+        value["route_health"] = self.dhcp_monitors.route_status(config)?;
+        value["wireguard_uplinks"] = self.dhcp_monitors.uplink_status()?;
         if !value.is_object() {
             value = json!({"services":value});
         }

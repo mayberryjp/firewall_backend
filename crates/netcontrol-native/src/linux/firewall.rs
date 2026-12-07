@@ -213,6 +213,14 @@ pub fn remove_owned(expected: &str) -> Result<()> {
 }
 
 pub fn apply(value: &Value, interfaces: &[crate::model::Link]) -> Result<()> {
+    apply_transition(value, interfaces, false)
+}
+
+pub fn apply_transition(
+    value: &Value,
+    interfaces: &[crate::model::Link],
+    preserve_guard: bool,
+) -> Result<()> {
     validate(value, interfaces)?;
     let logging = crate::firewall_plan::drop_logging_enabled(value)?;
     let plans = crate::firewall_plan::compile(value)?;
@@ -229,6 +237,47 @@ pub fn apply(value: &Value, interfaces: &[crate::model::Link]) -> Result<()> {
     batch.add(&table, MsgType::Add);
     batch.add(&table, MsgType::Del);
     batch.add(&table, MsgType::Add);
+    if preserve_guard
+        || interfaces
+            .iter()
+            .any(|link| super::wireguard_uplink::uplink(link).is_some())
+    {
+        let guard = Chain::new(&table)
+            .with_name("wireguard_uplink")
+            .with_type(ChainType::Filter)
+            .with_hook(Hook::new(HookClass::PostRouting, 110))
+            .with_policy(ChainPolicy::Accept)
+            .add_to_batch(&mut batch);
+        for link in interfaces {
+            if let Some(uplink) = super::wireguard_uplink::uplink(link) {
+                let name = std::ffi::CString::new(link.name.as_str())?;
+                if unsafe { libc::if_nametoindex(name.as_ptr()) } == 0 {
+                    continue;
+                }
+                Rule::new(&guard)?
+                    .with_expr(Meta::new(MetaType::Mark))
+                    .with_expr(Cmp::new(
+                        CmpOp::Eq,
+                        super::wireguard_uplink::mark(&link.name)?.to_ne_bytes(),
+                    ))
+                    .oiface(uplink)?
+                    .accept()
+                    .add_to_batch(&mut batch);
+            }
+        }
+        Rule::new(&guard)?
+            .with_expr(Meta::new(MetaType::Mark))
+            .with_expr(Bitwise::new(
+                super::wireguard_uplink::MASK.to_ne_bytes(),
+                0u32.to_ne_bytes(),
+            )?)
+            .with_expr(Cmp::new(
+                CmpOp::Eq,
+                super::wireguard_uplink::PREFIX.to_ne_bytes(),
+            ))
+            .with_expr(Immediate::new_verdict(VerdictKind::Drop))
+            .add_to_batch(&mut batch);
+    }
     Chain::new(&table)
         .with_name(super::experience_kernel::DROP_CHAIN)
         .add_to_batch(&mut batch);

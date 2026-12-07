@@ -239,17 +239,30 @@ fn settings(
 
 impl Control {
     pub fn validate(&self, value: &Value, ipv6: bool) -> Result<()> {
+        ensure!(
+            value.get("uplink_interface").is_none() || cfg!(feature = "nftables"),
+            "WireGuard uplink pinning requires the native nftables feature"
+        );
         settings(&self.keys, value, &self.dns, ipv6, false)?;
         Ok(())
     }
 
     pub fn apply(&self, name: &str, value: &Value, ipv6: bool) -> Result<()> {
         let (key, port, peers) = settings(&self.keys, value, &self.dns, ipv6, true)?;
+        let mark = value
+            .get("uplink_interface")
+            .map(|_| super::wireguard_uplink::mark(name))
+            .transpose()?;
         let name: InterfaceName = name.parse()?;
-        DeviceUpdate::new()
+        let update = DeviceUpdate::new()
             .set_private_key(key)
-            .set_listen_port(port)
-            .unset_fwmark()
+            .set_listen_port(port);
+        let update = if let Some(mark) = mark {
+            update.set_fwmark(mark)
+        } else {
+            update.unset_fwmark()
+        };
+        update
             .replace_peers()
             .add_peers(&peers)
             .apply(&name, Backend::Kernel)?;
@@ -259,10 +272,15 @@ impl Control {
     pub fn verify(&self, name: &str, value: &Value) -> Result<()> {
         let (key, port, peers) = settings(&self.keys, value, &self.dns, true, false)?;
         let device = Device::get(&name.parse()?, Backend::Kernel)?;
+        let mark = if value.get("uplink_interface").is_some() {
+            super::wireguard_uplink::mark(name)?
+        } else {
+            0
+        };
         crate::ensure_unchanged(
             device.public_key == Some(key.get_public())
                 && device.listen_port == Some(port)
-                && device.fwmark.unwrap_or_default() == 0,
+                && device.fwmark.unwrap_or_default() == mark,
             "WireGuard device configuration drift",
         )?;
         let expected: BTreeMap<_, _> = peers

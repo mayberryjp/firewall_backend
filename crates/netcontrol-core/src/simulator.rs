@@ -268,7 +268,21 @@ impl Backend for Simulator {
         }
         appliance.push(bgp.clone());
         Ok(
-            json!({"bgp":bgp,"appliance_services":appliance,"gateway_monitors":gateway_samples(config),"dhcp_relay":relays,"parent_interfaces":[],"softflowd":softflowd,
+            json!({"bgp":bgp,"appliance_services":appliance,"gateway_monitors":gateway_samples(config),
+            "route_health":config.routes.iter().filter(|route| route.health_monitor.is_some()).map(|route| json!({
+                "family":if route.destination.contains(':') {"ipv6"} else {"ipv4"},
+                "destination":route.destination,"table":route.table,"metric":route.metric,
+                "interface":route.interface,"monitor":route.health_monitor,
+                "state":if route.enabled {"simulated"} else {"disabled"},
+                "reason":if route.enabled {"unmeasured"} else {"disabled"},
+                "error":null,"installed_gateway":null,"changed_at":null
+            })).collect::<Vec<_>>(),
+            "wireguard_uplinks":config.interfaces.iter().filter_map(|link| link.wireguard.as_ref()
+                .and_then(|wg| wg.uplink_interface.as_ref()).map(|uplink| json!({
+                    "interface":link.name,"uplink_interface":uplink,"state":"simulated",
+                    "uplink_up":null,"mark":null,"table":null,"routes":null,"error":null
+                }))).collect::<Vec<_>>(),
+            "dhcp_relay":relays,"parent_interfaces":[],"softflowd":softflowd,
             "ipv6":{"enabled":config.ipv6_enabled,"status":"simulated","disable_ipv6":null,"drift":null},
             "rpf":{"mode":config.firewall.rpf_mode,"family":"ipv4","status":"simulated","rp_filter":null,"drift":null},
             "kernel_tunables":{"desired":config.kernel,"configured":config.kernel,"effective":self.live,"observed":self.live,

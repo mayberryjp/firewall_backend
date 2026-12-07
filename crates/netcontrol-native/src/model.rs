@@ -56,6 +56,12 @@ pub struct Route {
     pub metric: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedRoute {
+    pub route: Route,
+    pub monitor: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rule {
     pub source: String,
@@ -214,6 +220,8 @@ pub struct Network {
     #[serde(default)]
     pub dns: BTreeMap<String, netcontrol_core::DNSConfig>,
     pub routes: Vec<Route>,
+    #[serde(skip)]
+    pub tracked_routes: Vec<TrackedRoute>,
     #[serde(default)]
     pub blackhole: netcontrol_core::BlackholeConfig,
     #[serde(default, rename = "_monitor_policy_rules")]
@@ -233,6 +241,18 @@ impl Network {
         );
         let mut n: Self =
             serde_json::from_value(value.clone()).context("native network configuration")?;
+        if let Some(routes) = value.get("routes").and_then(Value::as_array) {
+            for value in routes {
+                if let Some(monitor) = value.get("health_monitor").and_then(Value::as_str) {
+                    let route: Route = serde_json::from_value(value.clone())?;
+                    n.routes.retain(|candidate| candidate != &route);
+                    n.tracked_routes.push(TrackedRoute {
+                        route,
+                        monitor: monitor.into(),
+                    });
+                }
+            }
+        }
         // Only private reboot snapshots supply observed rules instead of deriving them.
         if value.get("_monitor_policy_rules").is_none() {
             let mut sources = BTreeMap::new();
@@ -400,7 +420,11 @@ impl Network {
                     && !parents.contains(&self.blackhole.name)),
             "blackhole name must not match a managed or adopted interface"
         );
-        for route in &self.routes {
+        for route in self
+            .routes
+            .iter()
+            .chain(self.tracked_routes.iter().map(|tracked| &tracked.route))
+        {
             let (destination, _) = parse_prefix(&route.destination, true)?;
             ensure!(
                 route.table == 254 || (10000..=19999).contains(&route.table),

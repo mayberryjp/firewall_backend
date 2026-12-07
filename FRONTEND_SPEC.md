@@ -2815,9 +2815,11 @@ never automatically flush to obtain counters or apply a firewall rule change.
 
 ### 6.1.2 Gateway health and RTT variation
 
-Native IPv4/IPv6 ICMP monitoring is available, without dpinger. No automatic
-failover, configured forwarding-route changes, Prometheus endpoint, or persistent metric history is
-implemented. Gateways are independent named resources in `config.gateway_monitors`.
+Native IPv4/IPv6 ICMP monitoring is available, without dpinger. Monitors report
+health and optionally gate explicitly associated
+[health-tracked routes](#health-tracked-routes); unassociated routes are unchanged.
+No Prometheus endpoint or persistent metric history is implemented.
+Gateways are independent named resources in `config.gateway_monitors`.
 Edit them in the shared draft and submit a complete transaction, never through
 service repair. Disabled monitors retain their validated settings.
 
@@ -2869,18 +2871,27 @@ automatically, without a configuration revision. A 100 ms coordinator poll follo
 completed lease updates; kernel operations/worker startup add bounded processing
 time, so this is not a strict 100 ms end-to-end guarantee.
 
-Native DHCP paths use private IPv4 tables/socket marks 20000..20063 and exact
+Native DHCP and tracked explicit monitor paths share private tables/socket marks
+20000..20063 (DHCP IPv4, explicit IPv4/IPv6) and exact
 mark-plus-source-plus-output-interface rules at priorities 9000..9063, tagged protocol 244. A terminal
-unreachable route prevents lookup fall-through. These are owned runtime state,
-not public routes/rules or automatic WAN failover. Multiple monitors on one
+unreachable default and mark-only terminal rules at 9100..9163 reject FIB
+fall-through, including an empty private table. Every probe additionally checks
+the exact marked FIB route before sending and binds its source and interface;
+policy rules alone are not packet ACLs (Linux bound sockets can transmit despite
+terminal lookup errors). These are owned runtime state, not public
+routes/rules. Multiple monitors on one
 interface, including identical targets, have independent marked paths/windows;
-unmarked application traffic is unaffected by these DHCP rules. Foreign entries are not
+unmarked application traffic is unaffected by these private rules. Existing
+explicit-monitor source-policy rules described above remain in effect.
+Foreign entries are not
 overwritten; conflicts report unavailable/Unknown. Disable/delete, transaction
 rollback, repair/restart and recovery reconcile workers and tagged paths.
 
 Discover support with authenticated `GET /api/v1/runtime` (`state.read`):
 `capabilities.gateway_monitor_modes` is `["explicit","dhcp"]`, and
-`capabilities.dhcp_gateway_monitor_address_families` is `["ipv4"]`. If these
+`capabilities.dhcp_gateway_monitor_address_families` is `["ipv4"]`.
+`capabilities.route_health_tracking: true` enables the optional route association
+and runtime effective-state UI. If these
 signals are absent or omit DHCP/IPv4, do not offer DHCP mode or test support with
 a write. Capability means schema support, not operator opt-in, privileges or a
 current lease. No version endpoint or fallback contract is introduced.
@@ -2933,7 +2944,9 @@ ambiguous route or probe/path setup failure reports `error`/`unavailable`/Unknow
 with a diagnostic reason, not remote Down. Render waiting and unavailable
 reasons even when HTTP is `200`; reason text is diagnostic, not an enum.
 Resolved gateway is null for a direct DHCP route; resolved source/table remain
-present when probing. Disabled rows have null resolved values/reason. Simulator
+present when probing. Tracked explicit monitors also expose their private probe
+table in `resolved_routing_table`, not the configured data-route table; never
+copy resolved fields back into the draft. Disabled rows have null resolved values/reason. Simulator
 DHCP rows stay simulated/Unknown with null resolved values and an explanatory
 reason; no lease or measured success is fabricated.
 
@@ -6660,9 +6673,102 @@ flag, permission, saved configuration or migration.
 
 #### Configured routes
 
+Selecting a route's interface does not guarantee peer/upstream reachability.
+Without `health_monitor`, an enabled static route can remain installed during an
+outage. Opt-in health tracking below changes only associated routes.
+
 Table/editor: enabled toggle, destination network, optional gateway, managed
 interface, table, metric. Family badge derives from destination. Include
 text/table/interface/family/enabled filters and a separate delete action.
+
+##### Health-tracked routes
+
+Optional `routes[].health_monitor` is a nonempty, case-sensitive gateway-monitor
+name. Omit it for ordinary static behavior; do not send null or an empty string.
+Null/non-string returns `400`; invalid references or incompatible settings return
+`422`. The monitor must exist even for a disabled route. Enabled tracked routes
+require an enabled monitor and an up configured interface. Route/monitor must use
+the same interface and address family. Blackhole routes cannot be tracked.
+One monitor may track multiple compatible routes; the existing total monitor
+limit remains 64.
+
+Explicit next hops must match, or the route can be direct with
+`monitor.gateway == monitor.target`. A tracked explicit monitor requires its
+next hop on the configured source subnet, an IPv6 link-local next hop, or a
+WireGuard interface; arbitrary recursive next hops are rejected. WireGuard
+targets must match an enabled peer's AllowedIPs. The source must still be a
+configured address. DHCP monitors require `gateway: "dhcp"` or a direct route;
+the resolved route and probe next hop must agree at runtime, otherwise the route
+is suspended with an error. Tracking does not create routes for tunnel endpoints
+or edit AllowedIPs. Endpoint recursion/DNS/roaming underlay policy is not
+automatically validated: operators must keep outer tunnel traffic independently
+reachable outside the tracked overlay path.
+
+Synthetic route fragment, with a separately configured interface and compatible
+monitor:
+
+```json
+{"enabled":true,"destination":"10.80.0.0/16","gateway":"10.255.0.2","interface":"wg0","table":254,"metric":10,"health_monitor":"branch-health"}
+```
+
+Independent private probes continue on the selected interface while the data
+route is absent. Initial warmup, unknown/unavailable measurements, monotonic
+sample age over five seconds, interface/source loss and held `down` health
+suspend it. Ethernet/VLAN also require carrier; tunnel operational `UNKNOWN`
+alone is not failure. Fresh available held `up` or `degraded` installs/restores
+the original route. Use the existing monitor failure/recovery holds, without a
+second route hold. Path/source/index changes restart measurement warmup.
+The coordinator polls approximately every 100 ms plus bounded kernel/worker
+processing; this is not a strict end-to-end deadline. Healthy recovery does not
+override longest-prefix/metric/policy routing or migrate existing connections.
+
+**Withdrawal allows fallback, including a non-tunnel WAN default.** This is
+availability routing, not strict VPN pinning or leak prevention. Require an
+explicit firewall egress restriction or terminal drop route for VPN-only
+destinations. No implicit backup route, NAT/session migration or no-leak rule
+is created.
+
+Desired route reads/exports/revisions preserve `enabled` and `health_monitor`.
+Health transitions do not edit configuration, create revisions or reset
+transaction timers. Normal apply/rollback/recovery coordinates effective routes
+with DHCP: lease renewal cannot reinstall a health-suspended route. Restart
+discards cached health and reconciles exact owned routes from the durable native
+`route-health.json` ledger before starting new probes. Installation/deletion/
+ownership failures report error, never successful suspension/installation.
+
+`GET /api/v1/runtime` (`state.read`) adds `route_health: RouteHealth[]`, including
+one row per tracked declaration, disabled ones included. `[]` means no tracked
+routes. Identity is `(family, table, destination, metric)`:
+
+| Field | Type / meaning |
+| --- | --- |
+| `family` | `"ipv4"` or `"ipv6"` |
+| `destination`, `interface`, `monitor` | Canonical prefix, interface name, monitor name |
+| `table`, `metric` | Integer configuration values |
+| `state` | `"installed"`, `"suspended"`, `"disabled"`, `"error"`, `"simulated"` |
+| `reason` | `"healthy"`, `"monitor_down"`, `"monitor_unavailable"`, `"waiting_for_dhcp"`, `"disabled"`, `"kernel_error"`, `"coordinator_unavailable"`, `"unmeasured"` |
+| `error` | String or null; local path/next-hop/kernel/coordinator details |
+| `installed_gateway` | Address string or null (direct/absent/error/simulated); not a reachability assertion |
+| `changed_at` | RFC3339 UTC status-change string, or null before observation/when disabled/simulated |
+
+Interface/carrier/path failures use `monitor_unavailable` with an explanatory
+`error`, not a separate `interface_unavailable` reason. An `error` state means
+effective installation is uncertain; a failed deletion can leave the route
+installed. Simulator reports `simulated`/`unmeasured`, never healthy installation.
+Render desired Enabled separately from effective status and show reason/error.
+Use existing runtime polling, not a new fast poller or live-route dump.
+
+Use the complete transaction/confirmation workflow. Editing the association
+requires `routes.write` and `transactions.write`; monitor edits also require
+`gateway_monitors.write`. Do not silently disable/remove referenced monitors:
+incompatible enabled references return `422`. There is no new endpoint,
+permission or repair operation for editing this field. Gate the selector/status
+UI on `capabilities.route_health_tracking === true`. Coordinate backend
+availability before enabling controls; preserve references in full config drafts,
+history/export and rollback. See the
+[required handoff](docs/frontend-handoffs/2026-12-08.md).
+
+##### Ordinary route enablement
 
 Static routes accept `enabled: boolean`; omission defaults to `true` in requests
 and saved configurations, including revision records. Canonical responses always
@@ -8097,7 +8203,101 @@ Simulator results do not prove packet forwarding.
 Show WireGuard interfaces and peers using the same underlying draft as Interfaces.
 Fields: key reference, stable listen port, peer public key, optional numeric or DNS
 endpoint, allowed network list, persistent keepalive seconds, and a per-peer
-`enabled` toggle.
+`enabled` toggle. An optional per-interface uplink selector pins the outer
+transport as described below.
+
+#### Tunnel uplink pinning
+
+Optional `interfaces[].wireguard.uplink_interface` is a managed Ethernet/VLAN
+interface name. Omit it for normal system routing; explicit null/non-string is
+`400`, and empty/unknown/self/tunnel/dummy references are `422`. The selected
+interface must be configured up when the WireGuard interface is up. This is
+per WireGuard interface, not per peer, and does not depend on the WAN/LAN role
+label. One uplink may serve multiple tunnels.
+
+Synthetic WireGuard fragment:
+
+```json
+{"key_ref":"branch","listen_port":51820,"uplink_interface":"wan1","peers":[]}
+```
+
+**Only the encrypted outer transport is pinned.** The tunnel can use `wan1`
+even if the ordinary default route prefers `wan2`. If `wan1`, its address or
+usable next hop is unavailable, the tunnel stays blocked/disconnected instead
+of falling back to another WAN. Independent kernel WireGuard retry and
+approximately 100 ms route synchronization resume transport when the selected
+path is usable again; this is not a strict recovery deadline.
+
+No inner-traffic kill switch, firewall destination policy, BGP configuration,
+learned-route selection or AllowedIPs change is added. BGP may continue to
+learn/withdraw overlay routes normally; traffic whose BGP route disappears
+follows the existing routing/firewall policy. Do not label this feature
+"VPN-only traffic protection."
+
+The backend marks all outer packets from that WireGuard device and maintains
+a private IPv4/IPv6 routing policy using only the selected uplink's connected
+support, configured main-table static routes (including resolved DHCP-gateway
+routes), and installed DHCPv4 routes. Static underlay routes are derived from
+configuration independently of ordinary main routes that Linux can delete on
+link-down. Next-hop support and source addressing must actually be available.
+There is no automatic new WAN gateway/default, endpoint host-route generation,
+or BGP-route copying into the private policy. With
+`dhcp_clients[uplink].use_default_route:false`, provide an explicit eligible
+endpoint/default route if the target is off-link.
+
+Terminal policy/table guards plus a late nftables egress guard block marked
+packets on every other interface, including when a private table/rule is
+missing. Guards are installed before reconfiguring tunnel devices and remain
+while kernel devices are active, including daemon shutdown/restart. Private
+route changes refresh WireGuard endpoint source/route caches. Transaction
+rollback restores the old binding; omitting the field explicitly removes the
+binding and returns the device to ordinary routing.
+
+Numeric endpoints, DNS endpoint updates and authenticated roaming all use this
+same transport binding. DNS lookup itself still uses the existing system
+resolver and is not pinned by this field; resolver reachability must not depend
+on the tunnel being bootstrapped. This is not a physical-interface activation
+or address-repair feature: out-of-band admin-down can remove ordinary routes/
+IPv6 addresses, and those must be restored through normal interface management
+before that address family is usable.
+
+Runtime-owned marks/tables use `0x4e000000 | interface_index` (index must fit in
+24 bits), protocol 246, lookup priority 8000 and terminal priority 8001;
+nftables checks egress after source NAT at postrouting priority 110. These
+resources are reserved internal state, not configurable fwmarks, public policy
+rules or editable private routes. Foreign conflicts fail explicitly rather than
+being adopted. Native builds require nftables support and existing Linux
+network privileges; no new daemon flag or external service is introduced.
+
+`GET /api/v1/runtime` (`state.read`) adds
+`capabilities.wireguard_uplink_pinning: true` and
+`wireguard_uplinks: WireGuardUplink[]`. Each observed binding has:
+
+| Field | Type / meaning |
+| --- | --- |
+| `interface`, `uplink_interface` | WireGuard name and selected physical/VLAN name |
+| `state` | `"pinned"`, `"error"` or `"simulated"` |
+| `uplink_up` | Boolean administrative-up/carrier observation, or null when unmeasured/error |
+| `mark`, `table` | Runtime integer IDs, or null when unmeasured/error; never persist as configuration |
+| `routes` | Number of usable private nonterminal route entries, or null when unmeasured/error |
+| `error` | Diagnostic string or null |
+
+`pinned` means last policy reconciliation/readback succeeded, not a handshake
+or remote-health assertion. `pinned` with `uplink_up:false`/zero routes is normal
+fail-closed waiting, not WAN failover. `error` means enforcement/route state
+cannot be certified; do not present successful connection. Simulator is always
+unmeasured. An empty array means no cached binding observations; while startup
+is pending, do not infer that a configured binding was removed.
+
+Gate the selector on `capabilities.wireguard_uplink_pinning === true`; preserve
+the field in drafts, history/export and rollback. Use the complete
+`POST /api/v1/transactions` workflow with `transactions.write` and
+`wireguard.write`, plus permissions for other changed components. Existing
+confirmation/rollback, read authentication and error handling are unchanged.
+Show selected versus actual transport endpoint, uplink availability and
+binding errors separately from BGP and inner-route health. Deploy the supporting
+backend before enabling controls; see
+[required handoff 2026-12-08-02](docs/frontend-handoffs/2026-12-08.md#2026-12-08-02-wireguard-uplink-pinning).
 
 #### DNS peer endpoints
 
@@ -9113,6 +9313,7 @@ interface ManagedInterface {
   wireguard?: {
     key_ref: string;
     listen_port: number;
+    uplink_interface?: string; // Omit for ordinary routing; null is invalid.
     peers: Peer[];
   };
 }
@@ -9162,6 +9363,32 @@ interface Route {
   interface: string;
   table: number;
   metric: number;
+  health_monitor?: string; // Omit for untracked routes; null is invalid.
+}
+
+interface RouteHealth {
+  family: "ipv4" | "ipv6";
+  destination: string;
+  interface: string;
+  monitor: string;
+  table: number;
+  metric: number;
+  state: "installed" | "suspended" | "disabled" | "error" | "simulated";
+  reason: "healthy" | "monitor_down" | "monitor_unavailable" | "waiting_for_dhcp" | "disabled" | "kernel_error" | "coordinator_unavailable" | "unmeasured";
+  error: string | null;
+  installed_gateway: string | null;
+  changed_at: string | null;
+}
+
+interface WireGuardUplink {
+  interface: string;
+  uplink_interface: string;
+  state: "pinned" | "error" | "simulated";
+  uplink_up: boolean | null;
+  mark: number | null;
+  table: number | null;
+  routes: number | null;
+  error: string | null;
 }
 
 type RuleOrigin = "manual" | "import" | "system" | "inherited";
@@ -9396,7 +9623,11 @@ interface RuntimeState {
   capabilities: {
     gateway_monitor_modes: ("explicit" | "dhcp")[];
     dhcp_gateway_monitor_address_families: "ipv4"[];
+    route_health_tracking: boolean;
+    wireguard_uplink_pinning: boolean;
   };
+  route_health: RouteHealth[];
+  wireguard_uplinks: WireGuardUplink[];
   dhcp_clients?: DHCPClientRuntime;
   appliance_services: (ApplianceServiceStatus | MDNSStatus | UDPRelayStatus)[];
   parent_interfaces: ParentInterface[];

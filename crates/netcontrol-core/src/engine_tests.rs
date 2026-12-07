@@ -704,6 +704,92 @@ fn submit(e: &mut Engine, c: Config) -> Reply {
         json!({"base_revision":e.state.revision,"confirm_timeout_seconds":30,"description":" Update network ","config":c}),
     )
 }
+
+#[test]
+fn route_health_tracking_validates_persists_and_rolls_back() {
+    let value: Value =
+        serde_json::from_str(include_str!("../../../examples/gateway-monitoring.json")).unwrap();
+    let mut desired: Config = serde_json::from_value(value["config"].clone()).unwrap();
+    desired.interfaces[0].kind = "ethernet".into();
+    desired.interfaces[0].vlan = None;
+    desired.normalize();
+    desired.routes[0].health_monitor = Some("wan1-v4".into());
+    desired.validate().unwrap();
+    for (name, status) in [
+        (Value::Null, 400),
+        (json!(17), 400),
+        (json!(""), 422),
+        (json!("missing"), 422),
+        (json!("wan1-v6"), 422),
+        (json!("wan2-dhcp"), 422),
+    ] {
+        let fixture = Fixture::new();
+        let mut engine = fixture.engine();
+        let mut invalid = serde_json::to_value(&desired).unwrap();
+        invalid["routes"][0]["health_monitor"] = name;
+        let reply = request(
+            &mut engine,
+            "POST",
+            "/api/v1/transactions",
+            json!({"base_revision":test_revision(0),"confirm_timeout_seconds":30,"config":invalid}),
+        );
+        assert_eq!(reply.status, status, "{}", reply.body);
+    }
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let reply = submit(&mut engine, desired.clone());
+    assert_eq!(reply.status, 202, "{}", reply.body);
+    let id = reply.body["id"].as_str().unwrap();
+    assert_eq!(confirm(&mut engine, id).status, 200);
+    let runtime = request(&mut engine, "GET", "/api/v1/runtime", Value::Null);
+    assert_eq!(runtime.body["capabilities"]["route_health_tracking"], true);
+    assert_eq!(runtime.body["route_health"][0]["state"], "simulated");
+    assert_eq!(runtime.body["route_health"][0]["monitor"], "wan1-v4");
+    drop(engine);
+    let mut engine = Engine::open(
+        &fixture.path(),
+        Box::new(Simulator::with_config(desired.clone()).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(engine.saved_configuration(), &desired);
+    let mut changed = desired.clone();
+    changed.routes[0].health_monitor = None;
+    let denied = engine.request(
+        "POST",
+        "/api/v1/transactions",
+        "",
+        "operator",
+        &all()
+            .into_iter()
+            .filter(|permission| permission != "routes.write")
+            .collect::<Vec<_>>(),
+        &serde_json::to_vec(&json!({"base_revision":engine.state.revision,
+            "confirm_timeout_seconds":30,"config":changed}))
+        .unwrap(),
+    );
+    assert_eq!(denied.status, 403);
+    let reply = submit(&mut engine, changed);
+    assert_eq!(reply.status, 202, "{}", reply.body);
+    let id = reply.body["id"].as_str().unwrap();
+    assert_eq!(
+        request(
+            &mut engine,
+            "POST",
+            &format!("/api/v1/transactions/{id}/rollback"),
+            Value::Null
+        )
+        .status,
+        200
+    );
+    assert_eq!(engine.saved_configuration(), &desired);
+    let mut invalid = desired.clone();
+    invalid.gateway_monitors[0].enabled = false;
+    assert!(invalid.validate().is_err());
+    invalid.routes[0].enabled = false;
+    assert!(invalid.validate().is_ok());
+    invalid.gateway_monitors.remove(0);
+    assert!(invalid.validate().is_err());
+}
 fn confirm(e: &mut Engine, id: &str) -> Reply {
     request(
         e,
@@ -899,6 +985,95 @@ fn wireguard_dns_names_persist_and_rollback_through_authorized_transactions() {
     candidate.interfaces[0].wireguard.as_mut().unwrap().peers[0].endpoint =
         "https://vpn.example.test:51820".into();
     assert_eq!(submit(&mut engine, candidate).status, 422);
+}
+
+#[test]
+fn wireguard_uplink_binding_validates_authorizes_persists_and_rolls_back() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let mut candidate = config();
+    let mut uplink = candidate.interfaces[0].clone();
+    uplink.name = "wan1".into();
+    uplink.kind = "ethernet".into();
+    uplink.role = "wan".into();
+    uplink.addresses = vec!["198.51.100.2/24".into()];
+    candidate.interfaces.push(uplink);
+    candidate.interfaces[0].kind = "wireguard".into();
+    candidate.interfaces[0].wireguard = Some(
+        serde_json::from_value(json!({
+            "key_ref":"wg","listen_port":51820,"uplink_interface":"wan1","peers":[]
+        }))
+        .unwrap(),
+    );
+    for (value, status) in [
+        (Value::Null, 400),
+        (json!(true), 400),
+        (json!(""), 422),
+        (json!("missing"), 422),
+        (json!(candidate.interfaces[0].name), 422),
+    ] {
+        let mut invalid = serde_json::to_value(&candidate).unwrap();
+        invalid["interfaces"][0]["wireguard"]["uplink_interface"] = value;
+        let revision = engine.committed_revision();
+        let result = request(
+            &mut engine,
+            "POST",
+            "/api/v1/transactions",
+            json!({"base_revision":revision,"confirm_timeout_seconds":30,"config":invalid}),
+        );
+        assert_eq!(result.status, status, "{}", result.body);
+    }
+    let mut down = candidate.clone();
+    down.interfaces[1].up = false;
+    assert_eq!(submit(&mut engine, down).status, 422);
+    let permissions: Vec<_> = all()
+        .into_iter()
+        .filter(|permission| permission != "wireguard.write")
+        .collect();
+    let revision = engine.committed_revision();
+    assert_eq!(engine.request("POST", "/api/v1/transactions", "", "operator", &permissions,
+        &serde_json::to_vec(&json!({"base_revision":revision,"confirm_timeout_seconds":30,"config":candidate})).unwrap()).status, 403);
+    let pending = submit(&mut engine, candidate.clone());
+    assert_eq!(pending.status, 202, "{}", pending.body);
+    assert_eq!(
+        confirm(&mut engine, pending.body["id"].as_str().unwrap()).status,
+        200
+    );
+    let runtime = request(&mut engine, "GET", "/api/v1/runtime", Value::Null);
+    assert_eq!(
+        runtime.body["capabilities"]["wireguard_uplink_pinning"],
+        true
+    );
+    assert_eq!(runtime.body["wireguard_uplinks"][0]["state"], "simulated");
+    candidate.interfaces[0]
+        .wireguard
+        .as_mut()
+        .unwrap()
+        .uplink_interface = None;
+    let pending = submit(&mut engine, candidate);
+    assert_eq!(pending.status, 202, "{}", pending.body);
+    let id = pending.body["id"].as_str().unwrap().to_owned();
+    drop(engine);
+    let mut engine = fixture.engine();
+    assert_eq!(
+        request(
+            &mut engine,
+            "POST",
+            &format!("/api/v1/transactions/{id}/rollback"),
+            Value::Null
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        engine.saved_configuration().interfaces[0]
+            .wireguard
+            .as_ref()
+            .unwrap()
+            .uplink_interface
+            .as_deref(),
+        Some("wan1")
+    );
 }
 
 #[test]
@@ -4956,6 +5131,7 @@ fn toggling_a_wireguard_peer_requires_wireguard_write_and_commits_through_a_tran
     let mut config = config();
     config.interfaces[0].kind = "wireguard".into();
     config.interfaces[0].wireguard = Some(crate::WireGuard {
+        uplink_interface: None,
         key_ref: "lab-key".into(),
         listen_port: 51820,
         peers: vec![crate::Peer {

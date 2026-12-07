@@ -19,6 +19,7 @@ pub(crate) fn now() -> String {
 pub(crate) struct ContextState {
     stop: Arc<StopSignal>,
     pub status: Arc<Mutex<Value>>,
+    pub gateway_sample: Arc<Mutex<Option<crate::GatewaySample>>>,
 }
 struct StopSignal {
     requested: AtomicBool,
@@ -34,6 +35,7 @@ impl ContextState {
                 changed: Condvar::new(),
             }),
             status: Arc::new(Mutex::new(status)),
+            gateway_sample: Arc::new(Mutex::new(None)),
         }
     }
     pub fn stopping(&self) -> bool {
@@ -169,6 +171,9 @@ impl Worker {
                     if ctx.stopping() {
                         break;
                     }
+                    *ctx.gateway_sample
+                        .lock()
+                        .expect("gateway measurement poisoned") = None;
                     let text = match result {
                         Ok(()) => "service worker exited unexpectedly".to_owned(),
                         Err(error) => format!("{error:#}"),

@@ -4812,6 +4812,405 @@ fn native_wireguard_dns_refresh_failure_restart_rollback_and_disabled_peer() -> 
 
 #[test]
 #[ignore = "requires NETCONTROL_INTEGRATION=1, Linux namespace/net_admin privileges and nft/WireGuard modules"]
+fn native_wireguard_uplink_pinning_blocks_fallback_and_recovers() -> Result<()> {
+    use futures_util::TryStreamExt;
+    use std::{
+        net::UdpSocket,
+        os::fd::AsRawFd,
+        time::{Duration, Instant},
+    };
+    let local_fixture = Fixture::new()?;
+    let remote_fixture = Fixture::new()?;
+    let local_options = local_fixture.options();
+    let remote_options = remote_fixture.options();
+    let local_public = wireguard::create_key(&local_options.keys, "local")?;
+    let remote_public = wireguard::create_key(&remote_options.keys, "remote")?;
+    let mut local = Native::open(local_options.clone())?;
+    let mut remote = Native::open(remote_options)?;
+    let empty = Config::empty();
+    local.repair(&empty)?;
+    remote.repair(&empty)?;
+    let target = remote.namespace.clone();
+    session(local.namespace.clone(), move |rt, handle| {
+        rt.block_on(async {
+            for (inside, outside) in [("wan1", "peer1"), ("wan2", "peer2")] {
+                handle
+                    .link()
+                    .add(rtnetlink::LinkVeth::new(inside, outside).build())
+                    .execute()
+                    .await?;
+                let peer = networking::links(handle)
+                    .await?
+                    .into_iter()
+                    .find(|link| networking::name(link) == outside)
+                    .context("peer missing")?;
+                handle
+                    .link()
+                    .set(
+                        rtnetlink::LinkUnspec::new_with_index(peer.header.index)
+                            .setns_by_fd(target.as_raw_fd())
+                            .build(),
+                    )
+                    .execute()
+                    .await?;
+            }
+            Ok(())
+        })
+    })?;
+    let mut remote_config = config(json!({"ipv6_enabled":true,"interfaces":[
+        {"name":"peer1","kind":"ethernet","role":"wan","mtu":1500,"up":true,"addresses":["192.0.2.1/24","2001:db8:1::1/64"]},
+        {"name":"peer2","kind":"ethernet","role":"wan","mtu":1500,"up":true,"addresses":["198.51.100.1/24","2001:db8:2::1/64"]},
+        {"name":"service0","kind":"dummy","role":"unassigned","mtu":1500,"up":true,"addresses":["203.0.113.1/32","2001:db8:3::1/128"]},
+        {"name":"wg0","kind":"wireguard","role":"unassigned","mtu":1420,"up":true,"addresses":["10.9.0.2/30"],
+            "wireguard":{"key_ref":"remote","listen_port":51820,"peers":[{"public_key":local_public,"allowed_ips":["10.9.0.1/32"]}]}}
+    ]}))?;
+    remote_config.normalize();
+    remote_config.validate()?;
+    remote.apply(&empty, &remote_config)?;
+    let mut pinned = config(json!({"ipv6_enabled":true,"interfaces":[
+        {"name":"wan1","kind":"ethernet","role":"wan","mtu":1500,"up":true,"addresses":["192.0.2.2/24","2001:db8:1::2/64"]},
+        {"name":"wan2","kind":"ethernet","role":"wan","mtu":1500,"up":true,"addresses":["198.51.100.2/24","2001:db8:2::2/64"]},
+        {"name":"wg0","kind":"wireguard","role":"unassigned","mtu":1420,"up":true,"addresses":["10.9.0.1/30"],
+            "wireguard":{"key_ref":"local","listen_port":51820,"uplink_interface":"wan1",
+                "peers":[{"public_key":remote_public,"endpoint":"203.0.113.1:51820","allowed_ips":["10.9.0.2/32"]}]}}],
+        "routes":[
+            {"destination":"0.0.0.0/0","gateway":"192.0.2.1","interface":"wan1","table":254,"metric":100},
+            {"destination":"0.0.0.0/0","gateway":"198.51.100.1","interface":"wan2","table":254,"metric":10},
+            {"destination":"::/0","gateway":"2001:db8:1::1","interface":"wan1","table":254,"metric":100},
+            {"destination":"::/0","gateway":"2001:db8:2::1","interface":"wan2","table":254,"metric":10}]
+    }))?;
+    pinned.normalize();
+    pinned.validate()?;
+    local.apply(&empty, &pinned)?;
+    let send = |namespace: Arc<File>| -> Result<()> {
+        session(namespace, |_, _| {
+            UdpSocket::bind("10.9.0.1:0")?.send_to(b"tunnel-pinning", "10.9.0.2:45678")?;
+            Ok(())
+        })
+    };
+    let peer = |namespace: Arc<File>| -> Result<(Option<std::net::SocketAddr>, u64)> {
+        session(namespace, |_, _| {
+            let device = wireguard_control::Device::get(
+                &"wg0".parse()?,
+                wireguard_control::Backend::Kernel,
+            )?;
+            let peer = device.peers.first().context("remote peer missing")?;
+            Ok((peer.config.endpoint, peer.stats.rx_bytes))
+        })
+    };
+    let wait = |local_ns: Arc<File>, remote_ns: Arc<File>, expected: &str| -> Result<()> {
+        let expected: std::net::IpAddr = expected.parse()?;
+        let before = peer(remote_ns.clone())?.1;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            send(local_ns.clone())?;
+            std::thread::sleep(Duration::from_millis(100));
+            let (endpoint, received) = peer(remote_ns.clone())?;
+            if endpoint.is_some_and(|endpoint| endpoint.ip() == expected) && received > before {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "tunnel failed to use {expected}: {endpoint:?}, rx {received}"
+            );
+        }
+    };
+    wait(
+        local.namespace.clone(),
+        remote.namespace.clone(),
+        "192.0.2.2",
+    )?;
+    // DHCP route acquisition/removal must update the private table without a transaction.
+    for installed in [true, false] {
+        session(local.namespace.clone(), move |rt, handle| {
+            rt.block_on(async move {
+                let links = networking::links(handle).await?;
+                let index = links
+                    .iter()
+                    .find(|link| networking::name(link) == "wan1")
+                    .context("wan1 missing")?
+                    .header
+                    .index;
+                let route = rtnetlink::RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                    .destination_prefix("198.18.0.0".parse()?, 15)
+                    .table_id(254)
+                    .protocol(netlink_packet_route::route::RouteProtocol::Other(243))
+                    .gateway("192.0.2.1".parse()?)
+                    .output_interface(index)
+                    .priority(50)
+                    .build();
+                if installed {
+                    handle.route().add(route).execute().await?;
+                } else {
+                    handle.route().del(route).execute().await?;
+                }
+                Ok(())
+            })
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let copied = session(local.namespace.clone(), |rt, handle| {
+                rt.block_on(async {
+                    let mark = wireguard_uplink::mark("wg0")?;
+                    Ok(handle
+                        .route()
+                        .get(networking::route_query(rtnetlink::IpVersion::V4))
+                        .execute()
+                        .try_collect::<Vec<_>>()
+                        .await?
+                        .iter()
+                        .any(|message| {
+                            networking::route_key(message)
+                                .is_ok_and(|key| key == (mark, 50, "198.18.0.0/15".into()))
+                        }))
+                })
+            })?;
+            if copied == installed {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "private table did not follow DHCP route update"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let set_link = |namespace: Arc<File>, up: bool| -> Result<()> {
+        session(namespace, move |rt, handle| {
+            rt.block_on(async move {
+                let index = networking::links(handle)
+                    .await?
+                    .into_iter()
+                    .find(|link| networking::name(link) == "wan1")
+                    .context("wan1 missing")?
+                    .header
+                    .index;
+                let request = rtnetlink::LinkUnspec::new_with_index(index);
+                handle
+                    .link()
+                    .set(if up {
+                        request.up().build()
+                    } else {
+                        request.down().build()
+                    })
+                    .execute()
+                    .await?;
+                Ok(())
+            })
+        })
+    };
+    set_link(local.namespace.clone(), false)?;
+    std::thread::sleep(Duration::from_millis(300));
+    let before = peer(remote.namespace.clone())?;
+    for _ in 0..3 {
+        send(local.namespace.clone())?;
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        peer(remote.namespace.clone())?,
+        before,
+        "tunnel escaped through the working backup"
+    );
+    set_link(local.namespace.clone(), true)?;
+    wait(
+        local.namespace.clone(),
+        remote.namespace.clone(),
+        "192.0.2.2",
+    )?;
+    // Restore unrelated state purged by this test's out-of-band admin-down.
+    let restored = Network::parse(&pinned.operational_value()?)?;
+    session(local.namespace.clone(), move |rt, handle| {
+        rt.block_on(async {
+            let links = networking::links(handle).await?;
+            let index = links
+                .iter()
+                .find(|link| networking::name(link) == "wan1")
+                .context("wan1 missing")?
+                .header
+                .index;
+            let mut address = handle
+                .address()
+                .add(index, "2001:db8:1::2".parse()?, 64)
+                .replace();
+            address.message_mut().attributes.push(
+                netlink_packet_route::address::AddressAttribute::Flags(
+                    netlink_packet_route::address::AddressFlags::Nodad,
+                ),
+            );
+            address.execute().await?;
+            let mut present = Vec::new();
+            for version in [rtnetlink::IpVersion::V4, rtnetlink::IpVersion::V6] {
+                present.extend(
+                    handle
+                        .route()
+                        .get(networking::route_query(version))
+                        .execute()
+                        .try_collect::<Vec<_>>()
+                        .await?,
+                );
+            }
+            for route in &restored.routes {
+                if !present.iter().any(|message| {
+                    networking::route_key(message).is_ok_and(|key| {
+                        key == (route.table, route.metric, route.destination.clone())
+                    })
+                }) {
+                    networking::install_route(handle, route, &links, &restored.blackhole).await?;
+                }
+            }
+            Ok(())
+        })
+    })?;
+    let wg = pinned
+        .interfaces
+        .iter_mut()
+        .find_map(|link| link.wireguard.as_mut())
+        .unwrap();
+    wg.peers[0].endpoint = "[2001:db8:3::1]:51820".into();
+    let previous = local
+        .ownership()?
+        .committed_config
+        .context("configuration missing")?;
+    let previous: Config = serde_json::from_value(previous)?;
+    local.apply(&previous, &pinned)?;
+    wait(
+        local.namespace.clone(),
+        remote.namespace.clone(),
+        "2001:db8:1::2",
+    )?;
+    // Prove the egress guard independently of the policy table/rules.
+    let listener = session(remote.namespace.clone(), |_, _| {
+        let socket = UdpSocket::bind("[2001:db8:3::1]:40000")?;
+        socket.set_read_timeout(Some(Duration::from_millis(300)))?;
+        Ok(socket)
+    })?;
+    {
+        let _guard = local
+            .dhcp
+            .state
+            .lock()
+            .map_err(|_| anyhow!("DHCP state poisoned"))?;
+        session(local.namespace.clone(), |rt, handle| {
+            rt.block_on(async {
+                let mark = wireguard_uplink::mark("wg0")?;
+                for version in [rtnetlink::IpVersion::V4, rtnetlink::IpVersion::V6] {
+                    for message in handle
+                        .rule()
+                        .get(version.clone())
+                        .execute()
+                        .try_collect::<Vec<_>>()
+                        .await?
+                    {
+                        if message
+                            .attributes
+                            .contains(&netlink_packet_route::rule::RuleAttribute::FwMark(mark))
+                        {
+                            handle.rule().del(message).execute().await?;
+                        }
+                    }
+                    for message in handle
+                        .route()
+                        .get(networking::route_query(version))
+                        .execute()
+                        .try_collect::<Vec<_>>()
+                        .await?
+                    {
+                        if networking::route_key(&message)?.0 == mark {
+                            handle.route().del(message).execute().await?;
+                        }
+                    }
+                }
+                let unmarked = UdpSocket::bind("[::]:0")?;
+                unmarked.send_to(b"unmarked", "[2001:db8:3::1]:40000")?;
+                let marked = UdpSocket::bind("[::]:0")?;
+                ensure!(
+                    unsafe {
+                        libc::setsockopt(
+                            marked.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_MARK,
+                            (&mark as *const u32).cast(),
+                            4,
+                        )
+                    } == 0,
+                    "set mark failed"
+                );
+                if let Err(error) = marked.send_to(b"must-not-escape", "[2001:db8:3::1]:40000") {
+                    ensure!(
+                        error.kind() == std::io::ErrorKind::PermissionDenied,
+                        "marked send failed unexpectedly: {error}"
+                    );
+                }
+                Ok(())
+            })
+        })?;
+        let mut bytes = [0; 64];
+        let (size, source) = listener.recv_from(&mut bytes)?;
+        assert_eq!(&bytes[..size], b"unmarked");
+        assert_eq!(source.ip().to_string(), "2001:db8:2::2");
+        let error = listener.recv_from(&mut bytes).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+    }
+    wait(
+        local.namespace.clone(),
+        remote.namespace.clone(),
+        "2001:db8:1::2",
+    )?;
+    let mut backup = pinned.clone();
+    backup
+        .interfaces
+        .iter_mut()
+        .find_map(|link| link.wireguard.as_mut())
+        .unwrap()
+        .uplink_interface = Some("wan2".into());
+    local.apply(&pinned, &backup)?;
+    wait(
+        local.namespace.clone(),
+        remote.namespace.clone(),
+        "2001:db8:2::2",
+    )?;
+    drop(local);
+    let mut local = Native::open(local_options)?;
+    local.repair(&backup)?;
+    wait(
+        local.namespace.clone(),
+        remote.namespace.clone(),
+        "2001:db8:2::2",
+    )?;
+    let mut failing = pinned.clone();
+    failing.ntp.enabled = true;
+    failing.ntp.servers = vec!["192.0.2.123".into()];
+    assert!(local.apply(&backup, &failing).is_err());
+    assert_eq!(local.observe(&backup)?, backup);
+    wait(
+        local.namespace.clone(),
+        remote.namespace.clone(),
+        "2001:db8:2::2",
+    )?;
+    let mut unpinned = backup.clone();
+    unpinned
+        .interfaces
+        .iter_mut()
+        .find_map(|link| link.wireguard.as_mut())
+        .unwrap()
+        .uplink_interface = None;
+    local.apply(&backup, &unpinned)?;
+    session(local.namespace.clone(), |_, _| {
+        let device =
+            wireguard_control::Device::get(&"wg0".parse()?, wireguard_control::Backend::Kernel)?;
+        assert_eq!(device.fwmark.unwrap_or_default(), 0);
+        Ok(())
+    })?;
+    assert_eq!(local.dhcp_monitors.uplink_status()?, json!([]));
+    local.apply(&unpinned, &empty)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires NETCONTROL_INTEGRATION=1, Linux namespace/net_admin privileges and nft/WireGuard modules"]
 fn native_wireguard_peer_enabled_toggle_restart_and_rollback() -> Result<()> {
     let fixture = Fixture::new()?;
     let options = fixture.options();

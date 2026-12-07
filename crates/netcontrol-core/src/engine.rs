@@ -2597,6 +2597,8 @@ impl Engine {
             let mut runtime = self.backend.runtime(&config).map_err(service_error)?;
             runtime["capabilities"]["gateway_monitor_modes"] = json!(["explicit", "dhcp"]);
             runtime["capabilities"]["dhcp_gateway_monitor_address_families"] = json!(["ipv4"]);
+            runtime["capabilities"]["route_health_tracking"] = json!(true);
+            runtime["capabilities"]["wireguard_uplink_pinning"] = json!(true);
             let error = runtime.get("error").cloned().unwrap_or(json!(""));
             return match (path, service_status) {
                 ("/api/v1/runtime", _) => Ok(runtime),

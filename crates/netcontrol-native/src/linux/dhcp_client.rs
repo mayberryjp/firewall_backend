@@ -201,6 +201,7 @@ pub struct State {
     pub leases: BTreeMap<String, Lease>,
     pub errors: BTreeMap<String, String>,
     pub addressing: BTreeMap<String, Addressing>,
+    pub health_routes: Vec<super::route_health::Installed>,
 }
 
 #[derive(Clone, Default)]
@@ -257,6 +258,18 @@ pub fn effective(network: &mut Network, state: &State) -> Result<()> {
         }
     }
     network.routes = routes;
+    for installed in &state.health_routes {
+        if network.tracked_routes.contains(&installed.tracked)
+            && network
+                .gateway_monitors
+                .iter()
+                .any(|monitor| monitor == &installed.monitor)
+        {
+            network.routes.push(installed.route.clone());
+        }
+    }
+    network.routes.sort();
+    network.routes.dedup();
     for link in &mut network.interfaces {
         if network.dhcp_clients.contains_key(&link.name) {
             if let Some(lease) = state.leases.get(&link.name).filter(|lease| {

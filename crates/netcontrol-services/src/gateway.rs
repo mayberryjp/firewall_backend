@@ -329,7 +329,7 @@ fn path(config: &super::config::Gateway, index: u32) -> Result<()> {
     if let Some(mark) = config.routing_mark {
         attr(&mut p, 16, &mark.to_ne_bytes());
     }
-    if config.mode == "dhcp" || matches!(dst,IpAddr::V6(v) if v.is_unicast_link_local()) {
+    if config.routing_mark.is_some() || matches!(dst,IpAddr::V6(v) if v.is_unicast_link_local()) {
         attr(&mut p, 4, &index.to_ne_bytes());
     }
     let len = p.len() as u32;
@@ -514,6 +514,19 @@ fn prepare_inner(
                 socket::check_queue(fd.as_raw_fd())?;
                 // Finalize only deadlines preceding the receive drain.
                 let stats = window.observe(observed, &performance_log);
+                *ctx.gateway_sample
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("gateway measurement poisoned"))? =
+                    Some(crate::GatewaySample {
+                        health: match window.health.as_str() {
+                            "up" => crate::GatewayHealth::Up,
+                            "degraded" => crate::GatewayHealth::Degraded,
+                            "down" => crate::GatewayHealth::Down,
+                            _ => crate::GatewayHealth::Unknown,
+                        },
+                        available: stats["sample_status"] == "available",
+                        observed_at: Instant::now(),
+                    });
                 ctx.update(|s| s["statistics"] = stats);
                 sampled = Instant::now();
             }
