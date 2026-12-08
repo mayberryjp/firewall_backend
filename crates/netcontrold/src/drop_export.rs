@@ -454,11 +454,16 @@ impl Manager {
             }
             let Some(config) = &current else { continue };
             {
-                let batch = self
-                    .engine
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("engine unavailable"))?
-                    .take_drop_exports(config, 500);
+                let (batch, system) = {
+                    let mut engine = self
+                        .engine
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("engine unavailable"))?;
+                    (
+                        engine.take_drop_exports(config, 500),
+                        engine.saved_configuration().system.clone(),
+                    )
+                };
                 match batch {
                     Ok(batch) => {
                         if capture_generation
@@ -477,11 +482,7 @@ impl Manager {
                             retry_at = Instant::now();
                         }
                         capture_generation = Some(batch.generation);
-                        let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
-                            .context("read exporting hostname")?
-                            .trim()
-                            .to_owned();
-                        ensure!(!hostname.is_empty(), "exporting hostname is empty");
+                        let hostname = exporting_hostname(&system)?;
                         let mut discarded = 0u64;
                         for record in batch.records {
                             if !queue.push(generations.event(&record, &hostname)?)? {
@@ -635,6 +636,31 @@ fn bound_client(config: &DropExportConfig) -> Result<Client> {
     builder
         .build()
         .context("initialize firewall drop export HTTP client")
+}
+
+fn exporting_hostname(system: &netcontrol_core::SystemConfig) -> Result<String> {
+    let hostname = if system.hostname.is_empty() {
+        fs::read_to_string("/proc/sys/kernel/hostname")
+            .context("read exporting hostname")?
+            .trim()
+            .to_owned()
+    } else {
+        system.hostname.clone()
+    };
+    ensure!(!hostname.is_empty(), "exporting hostname is empty");
+    if system.domain.is_empty() {
+        return Ok(hostname);
+    }
+    let label = hostname
+        .split_once('.')
+        .map_or(hostname.as_str(), |(label, _)| label);
+    ensure!(!label.is_empty(), "exporting hostname label is empty");
+    let hostname = format!("{label}.{}", system.domain);
+    ensure!(
+        hostname.len() <= 253,
+        "exporting hostname and domain exceed 253 characters"
+    );
+    Ok(hostname)
 }
 
 #[derive(Default)]
@@ -852,6 +878,37 @@ mod tests {
             "tags":["tcp_finish","tcp_reset","ipv4_broadcast"]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn drop_export_hostname_uses_configured_name_and_domain() {
+        let mut system = netcontrol_core::SystemConfig {
+            hostname: "firewall".into(),
+            domain: "lab.example.test".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            exporting_hostname(&system).unwrap(),
+            "firewall.lab.example.test"
+        );
+        system.domain.clear();
+        assert_eq!(exporting_hostname(&system).unwrap(), "firewall");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_export_unmanaged_hostname_uses_kernel_name_and_configured_domain() {
+        let kernel = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        let mut system = netcontrol_core::SystemConfig::default();
+        assert_eq!(exporting_hostname(&system).unwrap(), kernel.trim());
+        system.domain = "lab.example.test".into();
+        assert_eq!(
+            exporting_hostname(&system).unwrap(),
+            format!(
+                "{}.lab.example.test",
+                kernel.trim().split('.').next().unwrap()
+            )
+        );
     }
 
     #[test]
@@ -1381,14 +1438,17 @@ mod tests {
             .create_token(&mut engine.lock().unwrap(), "synthetic-token")
             .unwrap();
         let (url, mut requests, server) = receiver(vec![]).await;
-        configure(
-            &mut engine.lock().unwrap(),
-            Some(DropExportConfig {
+        {
+            let mut engine = engine.lock().unwrap();
+            let mut candidate = engine.saved_configuration().clone();
+            candidate.system.domain = "lab.example.test".into();
+            candidate.firewall.drop_export = Some(DropExportConfig {
                 url,
                 token_ref: reference,
                 source_interface: None,
-            }),
-        );
+            });
+            configure_candidate(&mut engine, candidate);
+        }
         let (stop, receiver) = watch::channel(false);
         let worker = tokio::spawn(manager.clone().run(receiver));
         let first = tokio::time::timeout(Duration::from_secs(2), requests.recv())
@@ -1396,6 +1456,9 @@ mod tests {
             .unwrap()
             .unwrap()
             .1;
+        let expected_hostname =
+            exporting_hostname(&engine.lock().unwrap().saved_configuration().system).unwrap();
+        assert_eq!(first["events"][0]["hostname"], expected_hostname);
         let mut repeat = record();
         repeat.timestamp_ms += 1234;
         repeat.source_port = Some(42001);
@@ -1438,6 +1501,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(manager.status().unwrap()["known_patterns"], 1);
+        {
+            let mut engine = engine.lock().unwrap();
+            let mut candidate = engine.saved_configuration().clone();
+            candidate.system.domain = "other.example.test".into();
+            configure_candidate(&mut engine, candidate);
+        }
+        drops.lock().unwrap().push_back(record());
+        let renamed = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
+        let expected_hostname =
+            exporting_hostname(&engine.lock().unwrap().saved_configuration().system).unwrap();
+        assert_eq!(renamed["events"][0]["hostname"], expected_hostname);
+        assert_eq!(
+            hourly["events"][0]["hostname"],
+            first["events"][0]["hostname"]
+        );
         stop.send(true).unwrap();
         worker.await.unwrap().unwrap();
         server.abort();

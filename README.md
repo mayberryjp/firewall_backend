@@ -500,6 +500,10 @@ fail/retry rather than fall back to WAN if it is unavailable. This binds HTTP
 sockets, not system DNS lookups, and does not override downstream NAT. Source
 changes clear pending export memory and rebuild the client. See the
 [source-interface contract](FRONTEND_SPEC.md#http-firewall-drop-export).
+Each event's `hostname` includes committed `system.hostname` and `system.domain`
+(for example `firewall.lab.example.test`). An empty domain sends hostname only;
+an unmanaged hostname uses the kernel name, taking its first label when adding
+the configured domain. Queued events retain their original identity.
 All captured categories are exported, including broadcasts and TCP closures,
 subject to the existing capture rate/loss bounds. A pattern's first occurrence
 is queued immediately; repeats retain individual UUIDs/original timestamps in

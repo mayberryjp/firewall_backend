@@ -7279,7 +7279,7 @@ nonempty, at most 500 entries and **2 MiB (2,097,152 bytes)** of complete
 serialized UTF-8 JSON, including the envelope and separators. A synthetic event:
 
 ```json
-{"event_id":"ea39c6c0-7de7-47cb-b8d7-258978501edf","timestamp":"2026-12-02T09:00:00.123000000Z","hostname":"firewall-01","interface":"lan0","action":"DROP","direction":"ingress","ip_version":4,"source":{"ip":"192.0.2.2","port":42000},"destination":{"ip":"198.51.100.9","port":443},"protocol":6,"tcp_flags":["SYN"],"packet_bytes":60,"rule_id":"generation:1/rule:2","policy_generation":1,"reason":"rule-deny"}
+{"event_id":"ea39c6c0-7de7-47cb-b8d7-258978501edf","timestamp":"2026-12-02T09:00:00.123000000Z","hostname":"firewall.lab.example.test","interface":"lan0","action":"DROP","direction":"ingress","ip_version":4,"source":{"ip":"192.0.2.2","port":42000},"destination":{"ip":"198.51.100.9","port":443},"protocol":6,"tcp_flags":["SYN"],"packet_bytes":60,"rule_id":"generation:1/rule:2","policy_generation":1,"reason":"rule-deny"}
 ```
 
 Netcontrol adaptations to the container-firewall schema:
@@ -7288,8 +7288,18 @@ Netcontrol adaptations to the container-firewall schema:
   must deduplicate it: a canceled/interrupted request can already be accepted.
 - `timestamp` is UTC RFC3339 with nine fractional digits; capture currently has
   millisecond precision, so the final six digits are zero, not measured nanos.
-- `hostname` is the actual exporting kernel hostname read for each drained batch.
-  `interface` is the observed incoming host interface, not necessarily a veth.
+- `hostname` uses committed `system.hostname` plus `.` plus `system.domain`,
+  for example `firewall.lab.example.test`. An empty domain sends hostname only,
+  without a trailing dot. An empty/unmanaged configured hostname uses the
+  trimmed kernel hostname; when adding a configured domain, use only its first
+  label to avoid duplicating a kernel domain suffix. Resolve identity for each
+  drained batch, without DNS lookup. Empty names or a combined name exceeding
+  253 characters explicitly fail the exporter rather than omit the domain.
+  Queued events/retries retain their original name; committed identity changes
+  affect new events and therefore distinguish new patterns, without clearing
+  pending memory. Receivers must preserve/display the full dotted name, not
+  truncate it to the first label.
+- `interface` is the observed incoming host interface, not necessarily a veth.
   Missing names use `ifindex:N`, or `unknown` if no index exists.
 - `direction:"ingress"` means entry into Netcontrol's managed host/namespace,
   for both input and forwarding drops; it does **not** mean container outbound.

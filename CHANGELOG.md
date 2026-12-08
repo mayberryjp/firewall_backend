@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- Include committed system hostname and domain in HTTP firewall-drop events,
+  retaining the kernel-name fallback for unmanaged hostnames and original
+  identities on queued events/retries. Changed receiver identity semantics
+  (breaking for short-name grouping); next automatic calendar version.
+  [Receiver/frontend review 2026-12-08-03](docs/frontend-handoffs/2026-12-08.md#2026-12-08-03-qualified-firewall-drop-hostnames).
+
 - Support multiple installer WANs with distinct static/DHCP default-route metrics
   in plan order and LAN forwarding/masquerade on every WAN. Disable LAN DHCP
   default routes so they cannot override WAN preference. Retain wizard answers
