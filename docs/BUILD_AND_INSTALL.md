@@ -225,9 +225,14 @@ stderr; final setup URLs and binary/log locations remain on stdout.
 
 ANSI colors are enabled only when stderr is a terminal and `TERM` is not
 `dumb`. Set `NO_COLOR=1` to disable color; redirected logs contain plain text.
-Each step captures command output in a private temporary file, displays it on
+Except for release downloads, each step captures command output in a private temporary file, displays it on
 failure with the exit status, and removes it afterward. Successful command
 chatter is not retained. A long build can remain on one stage until it finishes.
+Release downloads stream curl's progress meter and errors directly to stderr,
+rather than hiding them in the stage log. Each attempt identifies its filename
+and attempt number; the meter shows transferred bytes, speed and time estimates,
+with percentage and remaining time when the server supplies the total size.
+Redirected stderr retains the meter output, which can include carriage returns.
 Console/connectivity, disabled automatic security updates, SSH exposure and
 LAN setup warnings remain visible. `--help` lists the options and key safety
 requirements; this guide contains the full deployment details.
@@ -1156,6 +1161,8 @@ falling below 1 KiB/s.
 Transient DNS/connection/interrupted-transfer errors and HTTP
 408/429/500/502/503/504 are retried; missing assets and certificate-validation
 errors fail immediately.
+Download progress and retry warnings remain visible throughout the download,
+including slow transfers and resumed binary attempts.
 
 The version-pinned binary resumes from its partial file between attempts.
 If the server refuses ranges, discard that partial file and retry from zero
@@ -1164,7 +1171,33 @@ from zero on each attempt, so a partially fetched latest-release response is
 never combined with a different response. Downloads are promoted from `.part`
 files only after curl succeeds and the size bound is checked; all existing
 manifest/size/SHA-256/ELF/compiled-version checks still apply before installation.
-There is no cross-invocation cache: rerunning after final failure starts fresh.
+Incomplete downloads are not retained across invocations. Completed, verified
+binaries are retained in `/var/cache/netcontrol-installer` so rerunning after a
+console setup failure does not download the same binary again. The cache is
+root-owned mode 0700, with mode-0600 single-link regular files; symlinks, unsafe
+permissions and concurrent cache preparation are refused explicitly.
+
+Every invocation still selects the latest published release and downloads its
+manifest and tagged service file over HTTPS. A cached binary is reused only when
+its manifest exactly matches the newly fetched manifest and its size, SHA-256
+and amd64 ELF header pass verification again. Compiled-version and current
+feature checks run before setup. A corrupt cache produces a warning and a fresh
+download; a changed release replaces the cached binary after validation.
+There is no offline fallback to an older release.
+
+Only one binary and its manifest are cached (at most 256 MiB plus 4 KiB); no
+version archive, network plan, credentials or appliance data is cached. The
+cache survives both setup failure and successful installation. Interrupted
+cache writes are revalidated on the next invocation, never executed unchecked.
+APT/prerequisite stages and the console wizard run again. Retry remains limited
+to fresh installations: existing appliance state/environment still cause
+refusal; do not delete them to force setup to restart.
+To discard only the installer cache, first ensure no installer is running:
+
+```sh
+sudo rm -f -- /var/cache/netcontrol-installer/netcontrold /var/cache/netcontrol-installer/manifest.json
+```
+
 CI artifact expiry
 does not govern installation. The removed `--run-id` option is rejected.
 Existing automated publication checks and distribution licensing obligations

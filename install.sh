@@ -707,7 +707,8 @@ prepare_network_plan() {
 }
 
 download_prebuilt() {
-    local destination=$1 version base
+    local destination=$1 cache=${2:-} version base reused=false comparison_status
+    installer_message step 'Downloading and verifying the latest release'
     release_download 'https://api.github.com/repos/mayberryjp/firewall_backend/releases/latest' \
         "$destination/release.json" 1048576 || return 1
     version=$(python3 - "$destination/release.json" <<'PY'
@@ -743,8 +744,38 @@ PY
     ) || { printf 'Cannot select a valid stable Ubuntu release.\n' >&2; return 1; }
     base="https://github.com/mayberryjp/firewall_backend/releases/download/v$version"
     release_download "$base/netcontrol-ubuntu-amd64.json" "$destination/manifest.json" 4096 || return 1
-    release_download "$base/netcontrold-ubuntu-amd64" "$destination/netcontrold" 268435456 true || return 1
-    python3 - "$destination" "$version" <<'PY' || return 1
+    if [[ -n $cache && -f $cache/manifest.json && -f $cache/netcontrold ]]; then
+        if cmp -- "$destination/manifest.json" "$cache/manifest.json" >/dev/null; then
+            if verify_release_files "$cache" "$version"; then
+                cp -- "$cache/netcontrold" "$destination/netcontrold" || return 1
+                reused=true
+                installer_message success "Reusing cached release v$version binary."
+            else
+                installer_message warning 'Cached binary failed verification; downloading a fresh copy.'
+            fi
+        else
+            comparison_status=$?
+            [[ $comparison_status -eq 1 ]] || return 1
+            installer_message step 'Cached manifest differs from the latest release; downloading its binary.'
+        fi
+    fi
+    if [[ $reused == false ]]; then
+        release_download "$base/netcontrold-ubuntu-amd64" "$destination/netcontrold" 268435456 true || return 1
+    fi
+    verify_release_files "$destination" "$version" || return 1
+    release_download \
+        "https://raw.githubusercontent.com/mayberryjp/firewall_backend/v$version/packaging/native/netcontrold.service" \
+        "$destination/netcontrold.service" 65536 || return 1
+    [[ -f $destination/netcontrold.service && -s $destination/netcontrold.service && ! -L $destination/netcontrold.service ]] || {
+        printf 'Release systemd unit is empty or not a regular download.\n' >&2
+        return 1
+    }
+    printf '%s\n' "$version" > "$destination/release-version" || return 1
+    installer_message success "Verified release v$version."
+}
+
+verify_release_files() {
+    python3 - "$1" "$2" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -777,6 +808,8 @@ if (not isinstance(manifest, dict)
         or not isinstance(manifest["sha256"], str)
         or not re.fullmatch(r"[0-9a-f]{64}", manifest["sha256"])):
     sys.exit("Invalid Ubuntu release manifest or release version mismatch")
+if binary_path.stat().st_size != manifest["size"]:
+    sys.exit("Release binary size or SHA-256 mismatch")
 with binary_path.open("rb") as binary:
     digest = hashlib.sha256()
     header = binary.read(64)
@@ -788,16 +821,44 @@ if binary_path.stat().st_size != manifest["size"] or digest.hexdigest() != manif
 if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
     sys.exit("Release binary must be an amd64 Linux ELF executable")
 PY
-    release_download \
-        "https://raw.githubusercontent.com/mayberryjp/firewall_backend/v$version/packaging/native/netcontrold.service" \
-        "$destination/netcontrold.service" 65536 || return 1
-    [[ -f $destination/netcontrold.service && -s $destination/netcontrold.service && ! -L $destination/netcontrold.service ]] || {
-        printf 'Release systemd unit is empty or not a regular download.\n' >&2
-        return 1
-    }
-    printf '%s\n' "$version" > "$destination/release-version" || return 1
-    installer_message success "Verified release v$version."
 }
+
+prepare_cached_prebuilt() (
+    local destination=$1 cache=$2 parent metadata owner mode file cache_lock
+    parent=$(dirname -- "$cache") || exit 1
+    [[ -d $parent && ! -L $parent ]] || {
+        installer_message error "Unsafe installer cache parent: $parent"
+        exit 1
+    }
+    metadata=$(stat -c '%u %a' -- "$parent") || exit 1
+    read -r owner mode <<< "$metadata"
+    [[ $owner == "$EUID" ]] && (( (8#$mode & 0022) == 0 )) || {
+        installer_message error "Installer cache parent must be owned by the installer user and not group/world writable: $parent"
+        exit 1
+    }
+    if [[ ! -e $cache && ! -L $cache ]]; then mkdir -m 0700 -- "$cache" || exit 1; fi
+    [[ -d $cache && ! -L $cache && $(stat -c '%u:%a' -- "$cache") == "$EUID:700" ]] || {
+        installer_message error "Unsafe installer cache; expected an owned mode-0700 directory: $cache"
+        exit 1
+    }
+    exec {cache_lock}< "$cache" || exit 1
+    flock --nonblock --exclusive "$cache_lock" || {
+        installer_message error "Another installer holds the cache lock, or it cannot be acquired: $cache"
+        exit 1
+    }
+    for file in "$cache/netcontrold" "$cache/manifest.json"; do
+        [[ ! -e $file && ! -L $file ]] && continue
+        [[ -f $file && ! -L $file && $(stat -c '%u:%a:%h' -- "$file") == "$EUID:600:1" ]] || {
+            installer_message error "Unsafe installer cache file; expected an owned mode-0600 regular file with one link: $file"
+            exit 1
+        }
+    done
+    download_prebuilt "$destination" "$cache" || exit 1
+    installer_step 'Checking release support' check_prebuilt "$destination" || exit 1
+    install -m 0600 -- "$destination/netcontrold" "$cache/netcontrold" || exit 1
+    install -m 0600 -- "$destination/manifest.json" "$cache/manifest.json" || exit 1
+    installer_message success "Verified binary retained in $cache for setup retries."
+)
 
 release_download() {
     local url=$1 destination=$2 limit=$3 resume=${4:-false}
@@ -807,8 +868,9 @@ release_download() {
     if [[ $resume == true ]]; then continuation=(--continue-at -); fi
     for attempt in 1 2 3 4 5; do
         if [[ $resume != true ]]; then : > "$partial" || return 1; fi
+        installer_message step "Downloading ${url##*/} (attempt $attempt/5)."
         if http_status=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location \
-            --silent --show-error --connect-timeout 30 --max-time 3600 \
+            --show-error --connect-timeout 30 --max-time 3600 \
             --speed-limit 1 --speed-time 300 --max-filesize "$limit" \
             "${continuation[@]}" --write-out '%{http_code}' --output "$partial" "$url"); then
             size=$(stat -c %s -- "$partial") || return 1
@@ -909,6 +971,8 @@ main() {
             '  --yes                Approve that supplied plan without a confirmation prompt' \
             '' \
             'Unattended installs require --network-plan FILE --yes.' \
+            'Reruns reuse the verified latest-release binary in /var/cache/netcontrol-installer.' \
+            'Metadata is fetched again; invalid/outdated binaries are downloaded again.' \
             'Replaces imported interface addressing/routes/DNS and firewall with the reviewed plan.' \
             'Allows router access from all LANs, LAN-to-WAN forwarding/NAT; drops unsolicited WAN traffic.' \
             'Disables unsupported settings and competing managers.' \
@@ -994,8 +1058,7 @@ main() {
     work=$(mktemp -d)
     printf -v cleanup 'rm -rf -- %q' "$work"
     trap "$cleanup" EXIT
-    installer_step 'Downloading and verifying the latest release' download_prebuilt "$work" || return 1
-    installer_step 'Checking release support' check_prebuilt "$work" || return 1
+    prepare_cached_prebuilt "$work" /var/cache/netcontrol-installer || return 1
     installer_message success "Release v$(< "$work/release-version") ready."
     if [[ $supplied == true ]]; then
         install -m 0600 -- "$network_plan" "$work/network-plan.json" || return 1

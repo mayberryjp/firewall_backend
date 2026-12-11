@@ -631,7 +631,14 @@ below-1-byte/s stall limit. Only the version-pinned binary resumes between
 attempts; metadata starts fresh and unsupported ranges discard partial data
 before retrying. Permanent HTTP/certificate failures remain explicit; all
 verification stays mandatory. Partial files are not retained across installer
-invocations. No frontend API, form or polling changes are needed.
+invocations, but one verified binary and manifest are retained in the root-only
+`/var/cache/netcontrol-installer` cache (at most 256 MiB plus 4 KiB). On a setup
+retry, fresh latest-release metadata/manifest must match the cache, and binary
+size/SHA-256/ELF/compiled-version/current-feature checks run again before use.
+Invalid or outdated cached binaries are downloaded again; tagged service files
+are fetched anew. No offline fallback, saved wizard answers, credentials or
+appliance-state reset is added. Existing state/environment still prevent fresh
+installation. No frontend API, form or polling changes are needed.
 The installer uses Python 3 for metadata verification only; protocol services
 remain in-process Rust. The Ubuntu assets are unsigned; trust rests on HTTPS and
 the GitHub repository/account, not an independent publisher signature.

@@ -4,6 +4,17 @@
 
 ### Fixed
 
+- Reuse a verified latest-release installer binary across console setup retries
+  using a private, locked, single-release cache. Revalidate against fresh release
+  metadata/manifest; replace invalid or outdated binaries and retain existing
+  appliance-state protection. Additive installer retry behavior; no API/schema
+  change; next automatic calendar version.
+
+- Show live installer release-download progress, filenames and attempt numbers
+  instead of hiding transfers in a stage log. Preserve bounded retries, binary
+  resume and release verification. Operator-output fix; no API/schema change;
+  next automatic calendar version.
+
 - Include committed system hostname and domain in HTTP firewall-drop events,
   retaining the kernel-name fallback for unmanaged hostnames and original
   identities on queued events/retries. Changed receiver identity semantics

@@ -1487,6 +1487,14 @@ from the latest published stable GitHub Release. No Rust/compiler installation,
 GitHub login, CI run ID or manual workflow dispatch is needed on the firewall.
 Transient downloads retry automatically; the version-pinned binary resumes
 within the same installer run, with longer bounded timeouts for slow links.
+Downloads show live curl progress on stderr, including transferred bytes,
+speed and time estimates (percentage/remaining time when the size is known),
+with the filename and attempt number.
+If console setup fails, rerun the installer: it reuses a matching verified binary
+from the root-only `/var/cache/netcontrol-installer` cache rather than downloading
+it again. Release metadata and the service file are still fetched; a new release
+or invalid cached binary requires a fresh binary download. Existing appliance
+state is never removed to allow a retry.
 See the [download command and prerequisites](docs/BUILD_AND_INSTALL.md#ubuntu-prebuilt-installation-amd64).
 From a local terminal, it walks through all Ethernet ports and VLANs, WAN/LAN
 roles, DHCP/static IPv4, WAN gateway/DNS and the management LAN before takeover:

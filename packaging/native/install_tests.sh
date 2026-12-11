@@ -223,7 +223,8 @@ python3 - <<'PY'
 from pathlib import Path
 install = Path("install.sh").read_text()
 main = install[install.index("\nmain() {"):]
-assert main.index("'Installing prerequisites'") < main.index("'Downloading and verifying") < main.index("management_address=$(prepare_network_plan") < main.index("'Disabling AppArmor'")
+assert main.index("'Installing prerequisites'") < main.index('prepare_cached_prebuilt "$work"') < main.index("management_address=$(prepare_network_plan") < main.index("'Disabling AppArmor'")
+assert 'installer_step \'Downloading and verifying' not in main
 upgrade = Path("upgrade.sh").read_text()
 deployment = upgrade[upgrade.index("\ndeploy_upgrade() {"):upgrade.index("\nmain() {")]
 assert "configure_apparmor && configure_conntrack" in deployment
@@ -1054,6 +1055,8 @@ for download_scenario in resume metadata_restart no_range range_416 unavailable 
         curl() {
             local output='' resume=false
             [[ $* == *'--connect-timeout 30 --max-time 3600 --speed-limit 1 --speed-time 300'* ]] || return 1
+            [[ $* != *--silent* && $* != *--no-progress-meter* ]] || return 1
+            printf 'Fixture transfer progress: 50%% received, 1 KiB/s, ETA 5s\n' >&2
             while [[ $# -gt 1 ]]; do
                 case $1 in
                     --output) output=$2; shift 2 ;;
@@ -1123,12 +1126,15 @@ for download_scenario in resume metadata_restart no_range range_416 unavailable 
             [[ ! -e $download_directory/waits ]]
         fi
         [[ ! -e $download_directory/output.part && ! -s $download_directory/stdout ]]
+        grep -Fq 'Fixture transfer progress: 50% received, 1 KiB/s, ETA 5s' "$download_directory/stderr"
+        grep -Fq "Downloading release (attempt $expected_attempts/5)." "$download_directory/stderr"
     )
 done
-printf 'Release download resume, fresh metadata retries, range fallback, retry limits and permanent failure tests passed.\n'
+printf 'Release download progress on stderr, resume, fresh metadata retries, range fallback, retry limits and permanent failure tests passed.\n'
 
 curl() {
     local url=${!#} output='' limit=''
+    local release_version=${release_version:-2026.11.05.2}
     [[ $* == *"--proto =https --proto-redir =https --tlsv1.2 --fail --location"* ]] || return 1
     while [[ $# -gt 1 ]]; do
         case $1 in
@@ -1142,14 +1148,14 @@ curl() {
         https://api.github.com/repos/mayberryjp/firewall_backend/releases/latest)
             [[ $limit == 1048576 && $scenario != api_failure && $scenario != no_release ]] || return 1
             cp "$fixture/release.json" "$output" ;;
-        https://github.com/mayberryjp/firewall_backend/releases/download/v2026.11.05.2/netcontrol-ubuntu-amd64.json)
+        https://github.com/mayberryjp/firewall_backend/releases/download/v"$release_version"/netcontrol-ubuntu-amd64.json)
             [[ $limit == 4096 && $scenario != missing_manifest ]] || return 1
             cp "$fixture/manifest.json" "$output" ;;
-        https://github.com/mayberryjp/firewall_backend/releases/download/v2026.11.05.2/netcontrold-ubuntu-amd64)
+        https://github.com/mayberryjp/firewall_backend/releases/download/v"$release_version"/netcontrold-ubuntu-amd64)
             [[ $limit == 268435456 && $scenario != missing_binary ]] || return 1
             cp "$fixture/binary" "$output"
             if [[ $scenario == tampered_binary ]]; then printf x >> "$output"; fi ;;
-        https://raw.githubusercontent.com/mayberryjp/firewall_backend/v2026.11.05.2/packaging/native/netcontrold.service)
+        https://raw.githubusercontent.com/mayberryjp/firewall_backend/v"$release_version"/packaging/native/netcontrold.service)
             [[ $limit == 65536 && $scenario != missing_unit ]] || return 1
             if [[ $scenario == empty_unit ]]; then : > "$output"
             else cp packaging/native/netcontrold.service "$output"; fi ;;
@@ -1236,6 +1242,81 @@ PY
         fi
     fi
 done
+for cache_scenario in retry corrupt changed new_release incomplete unsafe_directory symlink hardlink locked support_failure; do
+    (
+        scenario=valid
+        fixture="$temporary/release-valid"
+        cache_parent="$temporary/cache-$cache_scenario"
+        mkdir -m 0700 "$cache_parent"
+        cache="$cache_parent/cache"
+        first="$cache_parent/first"
+        second="$cache_parent/second"
+        mkdir "$first" "$second"
+        check_prebuilt() {
+            [[ $cache_scenario != support_failure ]] || {
+                printf 'Fixture release support failure.\n' >&2
+                return 1
+            }
+        }
+        prepare_network_plan() {
+            printf 'Fixture console setup failure.\n' >&2
+            return 1
+        }
+        if [[ $cache_scenario == support_failure ]]; then
+            if prepare_cached_prebuilt "$first" "$cache" > "$cache_parent/stdout" 2> "$cache_parent/stderr"; then exit 1; fi
+            [[ ! -e $cache/netcontrold && ! -e $cache/manifest.json ]]
+            grep -Fq 'Fixture release support failure' "$cache_parent/stderr"
+            exit 0
+        fi
+        prepare_cached_prebuilt "$first" "$cache" > "$cache_parent/stdout" 2> "$cache_parent/stderr"
+        if prepare_network_plan "$first/netcontrold" "$first/network-plan.json" false false \
+            > "$cache_parent/stdout" 2> "$cache_parent/stderr"; then exit 1; fi
+        [[ -f $cache/netcontrold && -f $cache/manifest.json ]]
+        [[ $(stat -c '%a' "$cache") == 700 && $(stat -c '%a:%h' "$cache/netcontrold") == 600:1 ]]
+        case $cache_scenario in
+            corrupt) printf x >> "$cache/netcontrold" ;;
+            changed) printf '\n' >> "$cache/manifest.json" ;;
+            new_release)
+                cp -R -- "$fixture" "$cache_parent/fixture"
+                fixture="$cache_parent/fixture"
+                release_version=2026.11.05.3
+                python3 - "$fixture" <<'PY'
+from pathlib import Path
+import sys
+
+directory = Path(sys.argv[1])
+for name in ("release.json", "manifest.json"):
+    path = directory / name
+    path.write_text(path.read_text().replace("2026.11.05.2", "2026.11.05.3"))
+PY
+                ;;
+            incomplete) rm -- "$cache/netcontrold" ;;
+            unsafe_directory) chmod 0777 "$cache" ;;
+            symlink) rm -- "$cache/netcontrold"; ln -s "$first/netcontrold" "$cache/netcontrold" ;;
+            hardlink) ln "$cache/netcontrold" "$cache_parent/other-link" ;;
+            locked) exec {held_lock}< "$cache"; flock --exclusive "$held_lock" ;;
+        esac
+        : > "$fixture/downloads"
+        if prepare_cached_prebuilt "$second" "$cache" > "$cache_parent/stdout" 2> "$cache_parent/stderr"; then
+            case $cache_scenario in retry|corrupt|changed|new_release|incomplete) ;; *) exit 1 ;; esac
+            verify_release_files "$cache" "${release_version:-2026.11.05.2}"
+            if [[ $cache_scenario == retry ]]; then
+                [[ $(wc -l < "$fixture/downloads") -eq 3 ]]
+                ! grep -Fxq 'https://github.com/mayberryjp/firewall_backend/releases/download/v2026.11.05.2/netcontrold-ubuntu-amd64' "$fixture/downloads"
+                grep -Fq 'Reusing cached release v2026.11.05.2 binary.' "$cache_parent/stderr"
+            else
+                [[ $(wc -l < "$fixture/downloads") -eq 4 ]]
+                if [[ $cache_scenario == corrupt ]]; then
+                    grep -Fq 'Cached binary failed verification' "$cache_parent/stderr"
+                fi
+            fi
+        else
+            case $cache_scenario in unsafe_directory|symlink|hardlink|locked) ;; *) cat "$cache_parent/stderr" >&2; exit 1 ;; esac
+            [[ ! -s $fixture/downloads && -s $cache_parent/stderr ]]
+        fi
+    )
+done
+printf 'Installer cache setup retry, revalidation, replacement, incomplete writes, permissions, links, locking and support-failure tests passed.\n'
 unset -f curl
 for scenario in valid wrong_version version_failure help_failure missing_option missing_takeover missing_conntrack_ownership missing_plan missing_wizard missing_check; do
     destination="$temporary/prebuilt-$scenario"
