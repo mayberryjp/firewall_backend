@@ -31,6 +31,11 @@
 
 ### Changed
 
+- Document the sequential review of 201 source/build files and all 122 filed
+  recommendations in the [source audit summary](SECURITY-REVIEW.md), including
+  security highlights, source locations and validation limits. Documentation
+  only; no runtime fixes or API/schema/frontend changes.
+
 - Send each firewall-drop pattern's first occurrence immediately and buffer
   subsequent individual UUID/timestamp events in exporter-relative 60-minute
   windows. Exclude source port/packet size from pattern identity; retain known
