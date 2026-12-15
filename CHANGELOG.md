@@ -31,6 +31,13 @@
 
 ### Changed
 
+- Record full-code validation of all 122 open audit issues: 121 labeled
+  `validated`, with simple explanations and suggested fixes, and one disproven
+  monitor-restart claim labeled `false_positive`. Preserve original issue text
+  and open state; document qualified impact claims and unrun native checks in
+  the [updated summary](SECURITY-REVIEW.md#full-code-issue-validation-follow-up).
+  Documentation/issue-triage only; no runtime fixes or API/frontend changes.
+
 - Document the sequential review of 201 source/build files and all 122 filed
   recommendations in the [source audit summary](SECURITY-REVIEW.md), including
   security highlights, source locations and validation limits. Documentation

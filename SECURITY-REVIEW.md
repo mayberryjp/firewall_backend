@@ -4,7 +4,10 @@
 - Reviewed commit:
   [`d5eab50676149ce53714b672a840119e1d2bdb73`](https://github.com/mayberryjp/firewall_backend/commit/d5eab50676149ce53714b672a840119e1d2bdb73).
 - Scope: 201 tracked source/build files, containing 147,803 lines.
-- Result: 122 GitHub issues: 10 high, 97 medium and 15 low priority.
+- Original result: 122 GitHub issues: 10 high, 97 medium and 15 low priority.
+- Full-code validation completed 2026-12-15: 121 issues labeled `validated`;
+  [#36](https://github.com/mayberryjp/firewall_backend/issues/36) labeled
+  `false_positive`. All 122 remain open.
 - Status: recommendations only. This document fixes no implementation issue
   and does not certify the appliance as secure or production-ready.
 
@@ -59,24 +62,86 @@ The audit made no implementation changes and started no services, Docker/WSL
 resources, dependency installations or large builds. The requested summary
 commit is documentation-only; it does not deploy, tag or publish software.
 
+## Full-code issue validation follow-up
+
+The follow-up scan began on 2026-12-14 and completed on 2026-12-15. It checked
+all 122 open issue claims against the complete codebase, following current
+callers, validators, operational configuration projections, helpers, dependencies,
+tests, recovery and shutdown paths rather than treating the original one-file
+reports as proof. Runtime source at the local documentation-only commit matched
+the public reviewed source commit above.
+
+Results and GitHub readback:
+
+- 121 issues received `validated`, an everyday-language explanation, a specific
+  suggested fix, surrounding-safeguard analysis and validation limits.
+- [#36](https://github.com/mayberryjp/firewall_backend/issues/36) received
+  `false_positive`. [Operational configuration](crates/netcontrol-core/src/model.rs#L1073)
+  removes disabled routes before workers are configured. With no enabled route
+  using the monitor, [standalone ownership](crates/netcontrol-services/src/lib.rs#L792)
+  creates its named worker and [restart dispatch](crates/netcontrol-native/src/linux.rs#L1790)
+  already selects it correctly. Removing the enabled-route predicate would
+  introduce the wrong dispatch rather than fix the alleged failure.
+- All 122 issue bodies, labels and open states were read back. Each has exactly
+  one requested classification label; original issue text was preserved below
+  the new validation section. No issue was closed, and no new open issue was
+  omitted at final verification.
+- All 753 evidence references were checked against existing source ranges.
+  Complete validation evidence and safe-check results are retained in each
+  issue's validation section.
+
+`validated` means the described problem or useful improvement is supported,
+not that every sentence of the original report was accepted unchanged or that
+the behavior was reproduced on a deployed appliance. Important corrections:
+
+- [#101](https://github.com/mayberryjp/firewall_backend/issues/101) describes a
+  real, intentional first-endpoint limitation, not a violation of the current
+  contract. Multi-address failover is an optional enhancement requiring a
+  deliberate contract change.
+- [#49](https://github.com/mayberryjp/firewall_backend/issues/49) has recurring
+  redundant WireGuard updates; quadratic CPU cost in an optimized build and
+  actual appliance slowdown were not established.
+- [#81](https://github.com/mayberryjp/firewall_backend/issues/81) concerns missing
+  uplink-source-address enforcement, not escape through a different WAN device.
+- [#103](https://github.com/mayberryjp/firewall_backend/issues/103) suppresses
+  cleanup errors, but successful log appends are already synchronized. A failed
+  final sync does not establish loss of recent acknowledged records.
+- Test-only findings remain test defects, not evidence that the corresponding
+  production protection is missing. Protocol/kernel-conditional findings retain
+  their actual prerequisites and unexecuted acceptance checks.
+
+Focused checks executed actual shell helpers/assertions with safe mocks where
+possible, plus bounded in-memory checks and exact dependency/kernel/protocol
+inspection. No Rust tests/builds or privileged Linux acceptance were run:
+`cargo` and `rustc` remained unavailable on PATH. Translated models were not
+reported as Rust execution. No networking, service, package or clock state was
+changed; no fixes were implemented.
+
 ## Security-related highlights
 
 These are a subset of the full issue inventory, not all reliability and
 performance recommendations. Preconditions and unexecuted runtime checks remain
 important: SSH exhaustion needs authentication, relay-agent impersonation
 depends on server policy, and the ICMPv6 trigger requires local packet admission.
+This table includes availability/resource risks as well as policy and reply
+correlation defects; it does not imply unauthenticated remote exposure for each.
 
 | # | Severity | File | Lines | Vulnerability | Confidence |
 |---|----------|------|-------|---------------|------------|
 | [13](https://github.com/mayberryjp/firewall_backend/issues/13) | 🟠 HIGH | [SSH server](crates/netcontrold/src/ssh.rs#L426) | 426-428 | Authenticated clients can accumulate unbounded queued shell output. | 9/10 |
-| [76](https://github.com/mayberryjp/firewall_backend/issues/76) | 🟠 HIGH | [Firewall takeover](crates/netcontrol-native/src/linux/takeover_firewall.rs#L281) | 281-289 | Dormant tables can suppress an active drop policy during import. | 8/10 |
+| [76](https://github.com/mayberryjp/firewall_backend/issues/76) | 🟠 HIGH | [Firewall takeover](crates/netcontrol-native/src/linux/takeover_firewall.rs#L281) | 281-289 | Dormant tables can suppress an active drop policy during import. | 9/10 |
 | [91](https://github.com/mayberryjp/firewall_backend/issues/91) | 🟠 HIGH | [mDNS worker](crates/netcontrol-services/src/mdns/linux.rs#L1659) | 1659-1666 | Small repeated queries can retain hundreds of MiB of decoded requester state. | 9/10 |
 | [82](https://github.com/mayberryjp/firewall_backend/issues/82) | 🟡 MEDIUM | [DHCP relay](crates/netcontrol-services/src/dhcp.rs#L143) | 143-146 | Clients can forge relay-agent identity in option 82. | 9/10 |
-| [88](https://github.com/mayberryjp/firewall_backend/issues/88) | 🟡 MEDIUM | [Gateway socket](crates/netcontrol-services/src/gateway/socket.rs#L80) | 80-84 | Unrelated malformed ICMPv6 traffic can repeatedly reset gateway monitors. | 8/10 |
-| [106](https://github.com/mayberryjp/firewall_backend/issues/106) | 🟡 MEDIUM | [Installer](install.sh#L386) | 386-392 | MOTD cleanup can delete unrelated PAM access restrictions. | 9/10 |
+| [88](https://github.com/mayberryjp/firewall_backend/issues/88) | 🟡 MEDIUM | [Gateway socket](crates/netcontrol-services/src/gateway/socket.rs#L80) | 80-84 | Unrelated malformed ICMPv6 traffic can repeatedly reset gateway monitors. | 9/10 |
+| [106](https://github.com/mayberryjp/firewall_backend/issues/106) | 🟡 MEDIUM | [Installer](install.sh#L386) | 386-392 | MOTD cleanup can delete unrelated PAM access restrictions. | 10/10 |
 | [121](https://github.com/mayberryjp/firewall_backend/issues/121) | 🟡 MEDIUM | [DHCPv4 socket](third_party/mozim/src/dhcpv4/socket.rs#L67) | 67-72 | Reply admission omits client and selected-server identity checks. | 9/10 |
 
 ## Complete issue inventory
+
+The table preserves all original issue numbers and priorities. Every entry is
+now labeled `validated` except the explicitly disproven
+[#36](https://github.com/mayberryjp/firewall_backend/issues/36); the live issue
+validation section takes precedence over any qualified original impact claim.
 
 ### Core configuration and transactions
 
@@ -127,7 +192,7 @@ depends on server policy, and the ICMPv6 trigger requires local packet admission
 | Issue | Priority | Source | Lines | Recommendation |
 |---|---|---|---|---|
 | [#35](https://github.com/mayberryjp/firewall_backend/issues/35) | 🟡 MEDIUM | [linux.rs](crates/netcontrol-native/src/linux.rs#L1794) | 1794-1797 | Reuse the guarded DHCP retry path for process restarts |
-| [#36](https://github.com/mayberryjp/firewall_backend/issues/36) | 🟡 MEDIUM | [linux.rs](crates/netcontrol-native/src/linux.rs#L1800) | 1800-1803 | Dispatch tracked-monitor restarts independently of route enablement |
+| [#36](https://github.com/mayberryjp/firewall_backend/issues/36) | 🟡 MEDIUM (original) | [linux.rs](crates/netcontrol-native/src/linux.rs#L1800) | 1800-1803 | **False positive:** disabled routes are filtered before worker ownership; current restart dispatch is correct |
 | [#37](https://github.com/mayberryjp/firewall_backend/issues/37) | 🟡 MEDIUM | [linux.rs](crates/netcontrol-native/src/linux.rs#L1806) | 1806-1807 | Restart only the named gateway instead of the whole route coordinator |
 | [#38](https://github.com/mayberryjp/firewall_backend/issues/38) | ⚪ LOW | [conntrack.rs](crates/netcontrol-native/src/conntrack.rs#L230) | 230-231 | Decode TCP state 9 as SYN_SENT2 |
 | [#39](https://github.com/mayberryjp/firewall_backend/issues/39) | 🟡 MEDIUM | [experience_analysis.rs](crates/netcontrol-native/src/experience_analysis.rs#L517) | 517-520 | Recognize repeated data-bearing SYNs without resetting the flow |
@@ -248,4 +313,6 @@ This documentation introduces no HTTP/API, configuration, authentication,
 deployment or frontend contract change. Future fixes must evaluate their own
 contract and frontend impact. No frontend handoff is required for this summary.
 See the [daily journal](docs/journal/2026-12-14.md) for the authorized summary
-commit's scope and validation.
+commit's scope and validation, and the
+[validation follow-up journal](docs/journal/2026-12-15.md) for the later scan
+and its separately authorized documentation commit.
