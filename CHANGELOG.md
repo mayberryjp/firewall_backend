@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Restart native DHCPv4 discovery on carrier restoration instead of waiting for
+  lease-renewal timers or accumulated retry backoff. Pause acquisition without
+  carrier, retain valid leased addressing, and continue expiry/shutdown handling.
+  Log carrier transitions; preserve durable lease rollback and manual retry.
+  Recovery behavior fix; no API/schema change; next automatic calendar version.
+  [Optional frontend help update](docs/frontend-handoffs/2026-12-16.md#2026-12-16-01-automatic-dhcpv4-carrier-recovery).
+
 - Reuse a verified latest-release installer binary across console setup retries
   using a private, locked, single-release cache. Revalidate against fresh release
   metadata/manifest; replace invalid or outdated binaries and retain existing

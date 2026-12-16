@@ -1,8 +1,14 @@
 use super::{networking, read_json, session, write_json};
 use crate::model::{Network, Route};
 use anyhow::{Context, Result, ensure};
+use futures_util::{Stream, StreamExt};
 use mozim::{DhcpV4Client, DhcpV4Config, DhcpV4Lease, DhcpV4State};
 use netcontrol_core::{Config, DHCPClientConfig, DNSConfig};
+use netlink_packet_core::NetlinkPayload;
+use netlink_packet_route::{
+    RouteNetlinkMessage,
+    link::{LinkFlags, LinkMessage},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -691,6 +697,61 @@ struct LeaseIntent {
     after: Lease,
 }
 
+struct Carrier {
+    index: u32,
+    name: String,
+    up: bool,
+}
+
+impl Carrier {
+    fn new(link: &LinkMessage) -> Self {
+        Self {
+            index: link.header.index,
+            name: networking::name(link),
+            up: Self::link_up(link),
+        }
+    }
+
+    fn link_up(link: &LinkMessage) -> bool {
+        link.header
+            .flags
+            .contains(LinkFlags::Up | LinkFlags::LowerUp)
+    }
+
+    async fn changed(
+        &mut self,
+        messages: &mut (impl Stream<Item = NetlinkPayload<RouteNetlinkMessage>> + Unpin),
+    ) -> Result<bool> {
+        while let Some(payload) = messages.next().await {
+            match payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link))
+                    if link.header.index == self.index =>
+                {
+                    ensure!(
+                        networking::name(&link) == self.name,
+                        "DHCP interface renamed; worker restart required"
+                    );
+                    let up = Self::link_up(&link);
+                    if up != self.up {
+                        self.up = up;
+                        return Ok(up);
+                    }
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(link))
+                    if link.header.index == self.index =>
+                {
+                    anyhow::bail!("DHCP interface deleted; worker restart required");
+                }
+                NetlinkPayload::Overrun(_) | NetlinkPayload::Error(_) => {
+                    anyhow::bail!("DHCP carrier notification lost or failed");
+                }
+                _ => {}
+            }
+        }
+        anyhow::bail!("DHCP carrier notification stream closed")
+    }
+}
+
 fn run(task: ClientTask) -> Result<()> {
     let ClientTask {
         namespace,
@@ -714,18 +775,17 @@ fn run(task: ClientTask) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let interface = name.clone();
-    let parent = session(namespace.clone(), move |rt, handle| {
-        rt.block_on(async {
-            networking::links(handle)
-                .await?
-                .iter()
-                .find(|link| networking::name(link) == interface)
-                .map(networking::parent)
-                .context("DHCP interface disappeared")
-        })
-    })?;
     runtime.block_on(async {
+        // Subscribe before the snapshot so a cable transition cannot fall between them.
+        let (connection, handle, messages) =
+            rtnetlink::new_multicast_connection(&[rtnetlink::MulticastGroup::Link])?;
+        let _connection = tokio::spawn(connection);
+        let links = tokio::time::timeout(Duration::from_secs(5), networking::links(&handle)).await??;
+        let link = links.iter().find(|link| networking::name(link) == name)
+            .context("DHCP interface disappeared")?;
+        let parent = networking::parent(link);
+        let mut carrier = Carrier::new(link);
+        let mut messages = messages.map(|(message, _)| message.payload);
         let mut config = DhcpV4Config::new(&name);
         config.set_iface_index(parent.index);
         config.set_iface_mac(&parent.mac)?;
@@ -735,17 +795,22 @@ fn run(task: ClientTask) -> Result<()> {
             ensure!(identifier.len() >= 2, "invalid DHCP client identifier");
             config.set_client_id(identifier[0], &identifier[1..]);
         } else { config.use_mac_as_client_id(); }
-        let mut client = tokio::time::timeout(Duration::from_secs(5), DhcpV4Client::init(config, seed.as_ref().map(Lease::wire).transpose()?)).await??;
+        let mut client = tokio::time::timeout(Duration::from_secs(5), DhcpV4Client::init(config.clone(), seed.as_ref().map(Lease::wire).transpose()?)).await??;
+        let mut maintenance = tokio::time::interval(Duration::from_millis(100));
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ready.send(Ok(())).map_err(|_| anyhow::anyhow!("DHCP startup caller disappeared"))?;
         loop {
             if stop.load(Ordering::Acquire) { return Ok::<(), anyhow::Error>(()); }
             let result = {
-                let running = client.run();
+                let carrier_up = carrier.up;
+                let running = async {
+                    if carrier_up { client.run().await } else { std::future::pending().await }
+                };
                 tokio::pin!(running);
                 loop {
                     tokio::select! {
-                        result = &mut running => break Some(result),
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        biased;
+                        _ = maintenance.tick() => {
                             if stop.load(Ordering::Acquire) { return Ok(()); }
                             let mut state = shared.lock().map_err(|_| anyhow::anyhow!("DHCP state poisoned"))?;
                             if state.leases.get(&name).is_some_and(|lease| !lease.valid()) {
@@ -757,6 +822,16 @@ fn run(task: ClientTask) -> Result<()> {
                                 break None;
                             }
                         }
+                        changed = carrier.changed(&mut messages) => {
+                            let up = changed.with_context(|| format!("watch DHCP carrier on {name}"))?;
+                            if up {
+                                tracing::info!(interface = %name, "DHCP carrier restored; restarting discovery");
+                            } else {
+                                tracing::info!(interface = %name, "DHCP carrier lost; acquisition paused");
+                            }
+                            break None;
+                        }
+                        result = &mut running => break Some(result),
                     }
                 }
             };
@@ -802,7 +877,9 @@ fn run(task: ClientTask) -> Result<()> {
                             tokio::time::sleep(Duration::from_millis(250)).await;
                         }
                     }
-            } else { client.clean_up(); }
+            } else {
+                client = DhcpV4Client::init(config.clone(), None).await?;
+            }
         }
     })
 }
@@ -810,6 +887,295 @@ fn run(task: ClientTask) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn carrier_message(index: u32, name: &str, up: bool) -> NetlinkPayload<RouteNetlinkMessage> {
+        let mut link = LinkMessage::default();
+        link.header.index = index;
+        link.header.flags = LinkFlags::Up;
+        if up {
+            link.header.flags |= LinkFlags::LowerUp;
+        }
+        link.attributes
+            .push(netlink_packet_route::link::LinkAttribute::IfName(
+                name.into(),
+            ));
+        NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link))
+    }
+
+    #[tokio::test]
+    async fn dhcp_carrier_ignores_duplicates_and_other_links() -> Result<()> {
+        let mut carrier = Carrier {
+            index: 7,
+            name: "wan0".into(),
+            up: true,
+        };
+        let mut messages = futures_util::stream::iter([
+            carrier_message(8, "other0", false),
+            carrier_message(7, "wan0", true),
+            carrier_message(7, "wan0", false),
+            carrier_message(7, "wan0", false),
+            carrier_message(8, "other0", true),
+            carrier_message(7, "wan0", true),
+        ]);
+        assert!(!carrier.changed(&mut messages).await?);
+        assert!(carrier.changed(&mut messages).await?);
+        assert!(carrier.changed(&mut messages).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dhcp_carrier_errors_on_deleted_renamed_or_lost_notifications() {
+        let mut deleted = LinkMessage::default();
+        deleted.header.index = 7;
+        for payload in [
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(deleted)),
+            carrier_message(7, "renamed0", true),
+            NetlinkPayload::Overrun(vec![]),
+        ] {
+            let mut carrier = Carrier {
+                index: 7,
+                name: "wan0".into(),
+                up: true,
+            };
+            assert!(
+                carrier
+                    .changed(&mut futures_util::stream::iter([payload]))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NETCONTROL_INTEGRATION=1 and Linux namespace/net_admin privileges"]
+    fn native_dhcp_carrier_reacquires_before_t1_preserves_lease_and_stops_down() -> Result<()> {
+        fn serve_lease(socket: &std::net::UdpSocket, address: [u8; 4]) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut request = [0; 1500];
+            loop {
+                ensure!(
+                    Instant::now() < deadline,
+                    "DHCP exchange exceeded three seconds"
+                );
+                let size = match socket.recv(&mut request) {
+                    Ok(size) => size,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                ensure!(size >= 240, "short test DHCP request");
+                let mut options = &request[240..size];
+                let mut kind = None;
+                while let Some((&code, remaining)) = options.split_first() {
+                    if code == 255 {
+                        break;
+                    }
+                    if code == 0 {
+                        options = remaining;
+                        continue;
+                    }
+                    let (&length, value) =
+                        remaining.split_first().context("missing option length")?;
+                    ensure!(value.len() >= usize::from(length), "short test DHCP option");
+                    if code == 53 {
+                        ensure!(length == 1, "invalid DHCP message type");
+                        kind = Some(value[0]);
+                    }
+                    options = &value[usize::from(length)..];
+                }
+                let reply_kind = match kind {
+                    Some(1) => 2,
+                    Some(3) => 5,
+                    _ => anyhow::bail!("unexpected test DHCP message {kind:?}"),
+                };
+                let mut reply = request[..240].to_vec();
+                reply[0] = 2;
+                reply[16..20].copy_from_slice(&address);
+                reply[20..24].copy_from_slice(&[192, 0, 2, 1]);
+                reply.extend_from_slice(&[
+                    53, 1, reply_kind, 54, 4, 192, 0, 2, 1, 51, 4, 0, 0, 14, 16, 58, 4, 0, 0, 7, 8,
+                    59, 4, 0, 0, 12, 78, 1, 4, 255, 255, 255, 0, 3, 4, 192, 0, 2, 1, 255,
+                ]);
+                socket.send_to(&reply, "192.0.2.255:68")?;
+                if reply_kind == 5 {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "DHCP exchange exceeded three seconds"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        let fixture = super::super::integration::Fixture::new()?;
+        let namespace = Arc::new(File::open(fixture.options().namespace)?);
+        let socket = session(namespace.clone(), |runtime, handle| {
+            runtime.block_on(async {
+                handle
+                    .link()
+                    .add(rtnetlink::LinkVeth::new("wan0", "peer0").build())
+                    .execute()
+                    .await?;
+                let links = networking::links(handle).await?;
+                let wan = links
+                    .iter()
+                    .find(|link| networking::name(link) == "wan0")
+                    .context("missing wan")?;
+                let peer = links
+                    .iter()
+                    .find(|link| networking::name(link) == "peer0")
+                    .context("missing peer")?;
+                handle
+                    .link()
+                    .set(
+                        rtnetlink::LinkUnspec::new_with_index(wan.header.index)
+                            .up()
+                            .build(),
+                    )
+                    .execute()
+                    .await?;
+                let mut address = handle
+                    .address()
+                    .add(peer.header.index, "192.0.2.1".parse()?, 24);
+                address.message_mut().attributes.push(
+                    netlink_packet_route::address::AddressAttribute::Flags(
+                        netlink_packet_route::address::AddressFlags::Noprefixroute,
+                    ),
+                );
+                address.execute().await?;
+                let socket = std::net::UdpSocket::bind("0.0.0.0:67")?;
+                socket.set_broadcast(true)?;
+                socket.set_read_timeout(Some(Duration::from_millis(300)))?;
+                Ok(socket)
+            })
+        })?;
+        let set_carrier = |up| {
+            session(namespace.clone(), move |runtime, handle| {
+                runtime.block_on(async {
+                    let links = networking::links(handle).await?;
+                    let peer = links
+                        .iter()
+                        .find(|link| networking::name(link) == "peer0")
+                        .context("missing peer")?;
+                    let message = rtnetlink::LinkUnspec::new_with_index(peer.header.index);
+                    handle
+                        .link()
+                        .set(if up {
+                            message.up().build()
+                        } else {
+                            message.down().build()
+                        })
+                        .execute()
+                        .await?;
+                    Ok(())
+                })
+            })
+        };
+        let directory = tempfile::tempdir()?;
+        let mut manager = Manager::new(namespace.clone(), directory.path().into(), false);
+        manager.configure(&json!({
+            "interfaces": [{"name":"wan0","kind":"ethernet","role":"wan","mtu":1500,"up":true}],
+            "dhcp_clients": {"wan0":{}}
+        }))?;
+        let mut buffer = [0; 1500];
+        let error = socket
+            .recv(&mut buffer)
+            .expect_err("DHCP must pause without carrier");
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        let wait_address = |expected: Option<&str>| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let state = manager.state.lock().unwrap();
+                ensure!(
+                    state.errors.is_empty(),
+                    "DHCP worker errors: {:?}",
+                    state.errors
+                );
+                if state.leases.get("wan0").map(|lease| lease.address.as_str()) == expected {
+                    return Ok(());
+                }
+                drop(state);
+                ensure!(
+                    Instant::now() < deadline,
+                    "DHCP lease state did not converge"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        set_carrier(true)?;
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let size = socket.recv(&mut buffer)?;
+        ensure!(size >= 240, "short initial discovery");
+        socket.set_read_timeout(Some(Duration::from_millis(300)))?;
+        std::thread::sleep(Duration::from_secs(6));
+        set_carrier(false)?;
+        std::thread::sleep(Duration::from_millis(150));
+        socket.set_nonblocking(true)?;
+        loop {
+            match socket.recv(&mut buffer) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        socket.set_nonblocking(false)?;
+        set_carrier(true)?;
+        serve_lease(&socket, [192, 0, 2, 10])?;
+        wait_address(Some("192.0.2.10/24"))?;
+        set_carrier(false)?;
+        std::thread::sleep(Duration::from_millis(150));
+        wait_address(Some("192.0.2.10/24"))?;
+        assert!(directory.path().join("dhcp-wan0.json").exists());
+        let kernel_addresses = || {
+            session(namespace.clone(), |runtime, handle| {
+                runtime.block_on(async {
+                    let links = networking::links(handle).await?;
+                    let wan = links
+                        .iter()
+                        .find(|link| networking::name(link) == "wan0")
+                        .context("missing wan")?;
+                    networking::addresses(handle, wan.header.index)
+                        .await?
+                        .iter()
+                        .map(networking::address_string)
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+        };
+        assert!(kernel_addresses()?.contains(&Some("192.0.2.10/24".into())));
+        set_carrier(true)?;
+        serve_lease(&socket, [192, 0, 2, 11])?;
+        wait_address(Some("192.0.2.11/24"))?;
+        let saved: Lease = read_json(&directory.path().join("dhcp-wan0.json"))?;
+        assert_eq!(saved.address, "192.0.2.11/24");
+        set_carrier(false)?;
+        manager
+            .state
+            .lock()
+            .unwrap()
+            .leases
+            .get_mut("wan0")
+            .unwrap()
+            .lifetime = 0;
+        wait_address(None)?;
+        assert!(!directory.path().join("dhcp-wan0.json").exists());
+        let addresses = kernel_addresses()?;
+        assert!(!addresses.contains(&Some("192.0.2.10/24".into())));
+        assert!(!addresses.contains(&Some("192.0.2.11/24".into())));
+        let started = Instant::now();
+        manager.shutdown()?;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        Ok(())
+    }
 
     #[test]
     fn dhcp_default_route_policy_preserves_learned_gateways_and_specific_routes() -> Result<()> {

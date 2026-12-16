@@ -1475,6 +1475,16 @@ monitors still work; learned defaults remain visible in runtime lease data.
 This does not delete defaults installed by other network managers.
 Routes may target main table `254` or reserved tables `10000..19999`.
 
+Native DHCPv4 watches kernel link notifications. Loss of administrative-up or
+carrier pauses acquisition; restoration starts fresh discovery immediately,
+without waiting for lease renewal or an earlier retry backoff. Discovery retains
+its initial random delay below 200 ms; server response and kernel/DNS application
+determine completion time, so there is no fixed lease-acquisition deadline.
+Still-valid leased addressing is retained until replacement, expiry or rejection,
+and expiry cleanup continues while disconnected. No DHCPRELEASE is sent.
+Carrier loss/restoration is logged in the Netcontrol diagnostics stream.
+This does not detect an upstream outage while Ethernet carrier remains up.
+
 The [frontend contract](FRONTEND_SPEC.md) records API fields, endpoints,
 permissions and workflow. The Rust rewrite changes persisted implementation and
 service lifecycle; see its current implementation notes and handoff before

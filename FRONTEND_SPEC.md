@@ -6225,6 +6225,26 @@ equate an enabled route, a retained expired lease, or a `200` configuration read
 with installed/forwarding traffic. No per-static-route installation field or
 automatic network-repair API is introduced. Reads do not repair drift.
 
+**Automatic DHCPv4 carrier recovery:** native clients subscribe to kernel link
+notifications before reading initial link state. Acquisition pauses while the
+interface lacks administrative-up or lower-layer carrier. A down-to-up transition
+starts fresh discovery, interrupting T1 renewal waits and discovery/request/
+renewal/rebinding backoff; repeated unchanged notifications and unrelated links
+do not restart the client. Initial carrier-down startup waits for restoration.
+The library's initial randomized discovery delay is below 200 ms; this is not an
+end-to-end timing guarantee. Scheduler load, in-flight kernel/DNS updates and
+server/network response can add delay; acquisition has no fixed completion bound.
+Carrier loss/restoration emits diagnostics in the existing Netcontrol log.
+
+Automatic recovery sends no DHCPRELEASE and retains still-valid leased
+address/routes/DNS until replacement, expiry or rejection. Expiry cleanup and
+shutdown continue while carrier is down. Existing durable lease application and
+rollback are unchanged. Link deletion/rename or a failed notification stream
+surfaces a worker error; it is not reported as successful recovery. An upstream
+failure with carrier still up does not trigger discovery. Configuration,
+revisions, HTTP paths, permissions and runtime field shapes are unchanged.
+Do not implement automatic HTTP retry-on-link-up in the frontend.
+
 **Manual DHCPv4 retry:** `POST /api/v1/interfaces/{name}/dhcp/retry` requires an
 API-key Bearer token with `interfaces.write`; `transactions.write` and
 `state.read` are not required for the action itself. Polling runtime separately
@@ -6267,7 +6287,8 @@ handle conflicts and errors without clearing drafts. Poll
 lease can remain visible during retry; its mere presence is not proof of a new
 acquisition. Compare `acquired_at`/expiry and show an unconfirmed outcome if no
 update is observed, rather than claiming success from `202`. No attempt ID,
-completion event, forced release, DHCPv6 retry or automatic retry is provided.
+completion event, forced release or DHCPv6 retry is provided. Automatic native
+carrier recovery above is independent of this manual HTTP action.
 
 Deployment: console takeover requires root network/BPF privileges,
 systemd/resolved, trusted persistent state and stable host identity. It supports
