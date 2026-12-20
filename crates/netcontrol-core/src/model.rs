@@ -1898,8 +1898,15 @@ impl Config {
                 "max_message_size must be between 132 and 65507 UDP payload bytes"
             );
             ensure!(
-                (1..=1000000).contains(&s.max_flows) && (64..=65535).contains(&s.snaplen),
-                "invalid max_flows/snaplen"
+                (1..=1000000).contains(&s.max_flows) && (128..=65535).contains(&s.snaplen),
+                "invalid max_flows (1..=1000000) or snaplen (128..=65535)"
+            );
+            ensure!(
+                !self
+                    .interfaces
+                    .iter()
+                    .any(|link| link.name == s.interface && link.kind == "wireguard"),
+                "flow exporters need an Ethernet-framed interface; WireGuard interfaces carry raw IP"
             );
             ensure!(
                 ["", "ip", "ip6", "tcp", "udp", "icmp", "icmp6"]

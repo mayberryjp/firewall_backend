@@ -375,8 +375,8 @@ impl Config {
                 "max_message_size must be between 132 and 65507 UDP payload bytes"
             );
             ensure!(
-                (1..=1_000_000).contains(&f.max_flows) && (64..=65535).contains(&f.snaplen),
-                "invalid flow capacity/snaplen"
+                (1..=1_000_000).contains(&f.max_flows) && (128..=65535).contains(&f.snaplen),
+                "invalid max_flows (1..=1000000) or snaplen (128..=65535)"
             );
             ensure!(
                 f.capture_filter.len() <= 4096

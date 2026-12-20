@@ -1185,7 +1185,7 @@ full-traffic estimates must account for the interval. Capture exclusions/drops
 and UDP delivery loss can still make totals incomplete. Byte-based exports use
 `max_message_size` (default 1200 UDP payload bytes, range 132..65,507), bounded
 by route PMTU with fragmentation disabled and `EMSGSIZE` re-batching of unsent
-records. IPFIX sends separate initial/periodic templates (600 seconds or 20
+records. IPFIX sends separate initial/periodic templates (60 seconds or 20
 data datagrams), not templates in every data message. See the
 [receiver requirements](docs/IPFIX_RECEIVER_SPEC.md) and
 [frontend contract](FRONTEND_SPEC.md#69-softflowd).

@@ -4,6 +4,36 @@
 
 ### Fixed
 
+- Stop silently capping the NetFlow/IPFIX capture socket receive buffer at
+  `net.core.rmem_max`. Request the intended 4 MiB with `SO_RCVBUFFORCE` (falling
+  back to the capped request with a warning when CAP_NET_ADMIN is missing), read
+  back the granted size and publish it as optional `capture_buffer_bytes` on
+  exporter status rows (8388608 is a full grant). On stock hosts this raises the
+  effective buffer from about 416 KiB to 8 MiB and reduces burst drops; each
+  exporter may hold up to that much kernel socket memory. Additive optional
+  field; next automatic calendar version.
+  [Optional frontend display 2026-12-20-02](docs/frontend-handoffs/2026-12-20.md#2026-12-20-02-ipfix-capture-buffer-size).
+
+- Keep the NetFlow/IPFIX exporter running through collector and route send
+  errors. `ECONNREFUSED` (a refusing collector answering ICMP port-unreachable),
+  `EAGAIN`, `ENOBUFS`, `ENETUNREACH`, `EHOSTUNREACH` and similar errors previously
+  failed the worker, discarding its flow table and the batch being sent and
+  closing capture for the 1-30 s restart backoff. They are now counted, recorded
+  and retried: unsent records stay in a bounded 65,536-record backlog (oldest
+  dropped and counted beyond that), templates are re-sent, and capture and flow
+  state continue. A failed route-MTU query keeps the current budget, and reaching
+  the two-second send deadline defers the remainder instead of failing. A
+  privileged regression reproduces the old restart loop and now passes.
+  Additive status fields and a behavior fix; next automatic calendar version.
+  [Optional frontend display 2026-12-20-03](docs/frontend-handoffs/2026-12-20.md#2026-12-20-03-ipfix-exporter-resilience-diagnostics-and-validation).
+
+- Accept TCP and UDP packets whose options and payload are not captured: only the
+  headers up to the TCP flags (and the UDP length) are read, so ordinary SYNs
+  with options are no longer counted as malformed at small `snaplen`.
+  Export the first IPv4/IPv6 fragment (offset 0) with its ports and its own IP
+  length instead of excluding it; later fragments remain excluded. Fix; next
+  automatic calendar version.
+
 - Restart native DHCPv4 discovery on carrier restoration instead of waiting for
   lease-renewal timers or accumulated retry backoff. Pause acquisition without
   carrier, retain valid leased addressing, and continue expiry/shutdown handling.
@@ -37,6 +67,16 @@
   [Optional frontend guidance 2026-12-07-01](docs/frontend-handoffs/2026-12-07.md#2026-12-07-01-multiple-installer-wans-and-targeted-corrections).
 
 ### Changed
+
+- **Breaking validation and contract changes for flow exporters.** `snaplen` is
+  now 128..65535 (64-127 return `422`); a managed WireGuard interface is rejected
+  with `422` and any other non-Ethernet capture device fails worker start with an
+  explicit error, because their raw-IP frames would be misparsed; the runtime
+  `fragments` value is `"non_first_excluded"` (was `"excluded"`); and IPFIX
+  templates refresh every 60 seconds or 20 data datagrams (was 600 seconds), so a
+  restarted collector recovers sooner. Receivers must accept the more frequent
+  identical refreshes. Next automatic calendar version.
+  [Required frontend review 2026-12-20-03](docs/frontend-handoffs/2026-12-20.md#2026-12-20-03-ipfix-exporter-resilience-diagnostics-and-validation).
 
 - Record full-code validation of all 122 open audit issues: 121 labeled
   `validated`, with simple explanations and suggested fixes, and one disproven
@@ -81,6 +121,22 @@
   [Required frontend coordination 2026-11-26-01](docs/frontend-handoffs/2026-11-26.md#2026-11-26-01-authoritative-sando-host-deletion).
 
 ### Added
+
+- Add exact-string `captured_packets`, `accounted_packets` and
+  `collector_excluded_packets` to exporter status, so frames read from the capture
+  socket reconcile with accounted, excluded, filtered, malformed and
+  collector-bound packets and can be compared with interface counters, plus
+  `export_backlog_flows`, `export_dropped_flows`, `last_export_error` and
+  `last_export_error_at` for the new retry behavior. Additive optional fields;
+  next automatic calendar version.
+  [Optional frontend display 2026-12-20-03](docs/frontend-handoffs/2026-12-20.md#2026-12-20-03-ipfix-exporter-resilience-diagnostics-and-validation).
+
+- Add `last_error_at` (RFC 3339 UTC) to native service worker status rows, set
+  and retained with `last_error`, so operators can tell a recovered historical
+  failure (for example an exporter's `Connection refused`) from a current one.
+  Additive optional field on `GET /api/v1/runtime`, `/services/softflowd/status`
+  and other native worker rows; next automatic calendar version.
+  [Optional frontend display 2026-12-20-01](docs/frontend-handoffs/2026-12-20.md#2026-12-20-01-worker-last-error-timestamp).
 
 - Add optional WireGuard `uplink_interface` for fail-closed outer transport
   pinning to a managed Ethernet/VLAN uplink. Use independent private routing,

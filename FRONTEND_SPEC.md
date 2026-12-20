@@ -3115,7 +3115,9 @@ and unwind panics automatically with capped 1, 2, 4, 8, 16, 30-second backoff.
 An attempt lasting at least 60 seconds resets the delay. Optional recovery fields
 on native worker rows (and explicit gateway monitor rows) are `retrying: boolean`,
 `restart_count: number` (nonnegative failed/ended attempt count since supervisor
-creation), and `last_error: string` (retained after recovery). `state: "error"`
+creation), `last_error: string` (retained after recovery) and
+`last_error_at: string` (RFC 3339 UTC time that failure was observed; set and
+retained with `last_error`, absent until a failure occurs). `state: "error"`
 with `retrying: true` is a live recovering supervisor, not a disabled setting.
 `started_at` describes the latest ready execution attempt. Current `error` clears
 on readiness; fresh NTP sample collection resumes as `warming_up`, not stale
@@ -4695,6 +4697,7 @@ interface UDPRelayStatus {
   collected_at: Timestamp | null;
   error?: string | null;
   last_error?: string | null;
+  last_error_at?: Timestamp | null;
   retrying?: boolean;
   restart_count?: number;
   received_packets: string;
@@ -8452,7 +8455,10 @@ Editor: name, enabled, capture interface, numeric collector address/port, export
 version, configurable sampling rate, maximum UDP message size, maximum flows, snap length, promiscuous capture, optional
 capture filter chosen from empty, `ip`, `ip6`, `tcp`, `udp`, `icmp`, `icmp6`,
 and optional timeout overrides. Arbitrary BPF expressions are not supported.
-Fragments and IPv6 jumbograms are excluded. Only NetFlow v5 and IPFIX v10 are
+Later (non-first) fragments and IPv6 jumbograms are excluded; a first fragment is
+exported with its own length. The capture interface must be Ethernet-framed
+(a managed WireGuard interface returns `422`) and `snaplen` must be 128..65535.
+Only NetFlow v5 and IPFIX v10 are
 supported; v1/v9 return `422`, including disabled entries. V5 exports IPv4;
 IPFIX supports IPv4 and IPv6. Required `sampling_rate` is configurable for
 all versions: 1..1,000,000, with v5 limited to 16,383, including disabled
@@ -8486,8 +8492,9 @@ exporter retries only unsent records, disables fragmentation and surfaces
 terminal failures. Kernel route PMTU is not proof of delivery.
 
 IPFIX sends two separate initial template-only datagrams, then one every
-**600 seconds or 20 successful data datagrams**, whichever first, even while
-idle and independently of `expint`. These limits are fixed, not editor fields.
+**60 seconds or 20 successful data datagrams**, whichever first, even while
+idle and independently of `expint`; templates are also re-sent after a transient
+send failure. These limits are fixed, not editor fields.
 Data messages contain no templates. Receivers must cache session-scoped
 definitions and handle missing/reordered refreshes. Successful template sends
 contribute to UDP packet/byte totals, not flow totals or sequence; repeated
@@ -8532,8 +8539,10 @@ status endpoint with `state.read`; no new write/reset endpoint is introduced.
 Timeout expiry uses ordered indexes and at most 64 records per maintenance
 iteration, not full-table scans; a due backlog drains between capture iterations
 without another `expint` wait. The export interval alone is not a maximum export
-delay under backlog. UDP sends are nonblocking; normal encode/send/deadline
-errors still fail the worker. Shutdown flushing is best-effort in batches of
+delay under backlog. UDP sends are nonblocking; collector/route send errors
+(`ECONNREFUSED`, `ENETUNREACH`, `EAGAIN`, `ENOBUFS` and similar) keep the worker
+and retry (see below), while encoding errors and other non-transient send errors
+still fail the worker. Shutdown flushing is best-effort in batches of
 at most 64 records with a two-second total deadline; incomplete flush/send
 failure is explicitly logged. Stopped totals reflect successful local sends,
 not guaranteed export of every formerly active flow. No field/type,
@@ -8545,8 +8554,8 @@ string) and `statistics_complete` (boolean). Enabled native workers initialize
 these to `"0"` and `true`; each export-scan poll accumulates socket drops and any
 observed loss makes statistics incomplete until worker restart. Shutdown retains
 the values. These are socket drops before application sampling/parsing/filtering, not a
-count of lost flow records. Capture/statistics socket errors and export failures
-still produce `state: "error"` and can fail confirmation.
+count of lost flow records. Capture/statistics socket errors and non-transient
+export errors still produce `state: "error"` and can fail confirmation.
 
 Show an inline warning naming the instance and exact dropped-packet count when
 `statistics_complete === false`; explain that flow totals may undercount traffic
@@ -8557,6 +8566,25 @@ No automatic retry, reconciliation or transaction replay is warranted by this
 warning; the existing unknown-write recovery rules still apply.
 Sampling alone does not set `statistics_complete` false; true does not imply
 unsampled capture. Display the configured/runtime sampling rate separately.
+
+Export failures that a retry can fix do not change `state` from `running`. Optional
+exporter status fields describe them: `export_errors` (exact string; failed
+batches), `last_export_error` and `last_export_error_at` (latest send failure,
+RFC 3339 UTC, retained after recovery), `export_backlog_flows` (number; records
+held for retry) and `export_dropped_flows` (exact string; records discarded when
+the 65,536-record backlog overflowed). Show a warning while the last error is
+recent or the backlog is nonzero, and treat `export_dropped_flows` above `"0"` as
+lost flow records. Optional `captured_packets`, `accounted_packets` and
+`collector_excluded_packets` (exact strings) count frames read from the capture
+socket, sampled packets added to flows and collector-bound UDP skipped; with
+unsampled capture and no drops, `captured_packets` equals those two plus
+`excluded_packets`, `filtered_packets` and `malformed_packets`. Use
+`captured_packets` to tell capture loss from export or collector loss. Treat
+absent fields as unknown. The `fragments` value is now `"non_first_excluded"`.
+Optional `capture_buffer_bytes` is the receive buffer the kernel granted the
+capture socket (8388608 for the requested 4 MiB, which the kernel doubles). A
+smaller value means the buffer was capped and bursts drop sooner; show it as
+diagnostic detail next to the drop warning, and treat an absent value as unknown.
 
 **Reconcile services** is a separate explicitly confirmed runtime action. It sends
 a bodyless POST using stored committed/pending configuration, not the draft.
@@ -8854,7 +8882,7 @@ unsupported route-table/port-uniqueness restrictions.
 | Sampling rate | Required integer 1..1000000; v5 maximum 16383; 1 means unsampled; validate disabled entries too; invalid integers return 422 |
 | Maximum message size | Optional integer 132..65507 UDP payload bytes; default 1200; includes headers/sets/padding; actual PMTU-constrained budget may be smaller |
 | Max flows | 1..1000000 |
-| Snap length | 64..65535 bytes |
+| Snap length | 128..65535 bytes |
 | Capture filter | Optional; exactly empty, `ip`, `ip6`, `tcp`, `udp`, `icmp`, or `icmp6` |
 | Timeout names | Only `general`, `tcp`, `tcp.rst`, `tcp.fin`, `udp`, `icmp`, `maxlife`, `expint` |
 | Timeout values | 0..604800 seconds; `general`, when present, must be >= 1 |
@@ -9170,6 +9198,7 @@ interface ApplianceServiceStatus {
   retrying?: boolean;
   restart_count?: number;
   last_error?: string;
+  last_error_at?: Timestamp; // when last_error was observed
   error?: string;
   sample_status?: "warming_up" | "available" | "unavailable";
   server?: string;
@@ -9619,12 +9648,13 @@ interface SoftflowdStatus {
   scope?: "managed";
   export_version?: 5 | 10;
   address_family?: "ipv4" | "dual";
-  fragments?: "excluded";
+  fragments?: "non_first_excluded";
   capture_filter?: string;
   sampling_rate?: number;
   sampling_metadata?: boolean; // True for supported exporter workers.
   max_message_size?: number; // Configured UDP payload cap, bytes.
   message_size_limit?: number; // Current route/EMSGSIZE-constrained budget, bytes.
+  capture_buffer_bytes?: number; // Kernel-granted capture receive buffer, bytes; 8388608 is a full grant, less means capped.
   started_at?: Timestamp;
   error?: string;
   dropped_packets?: string; // Exact cumulative AF_PACKET drops since worker start.
@@ -9635,7 +9665,14 @@ interface SoftflowdStatus {
   exported_bytes?: string; // UDP payload bytes, including templates/padding.
   exported_flow_packets?: string; // Sampled packets represented by sent records.
   exported_flow_bytes?: string; // Sampled layer-3 bytes represented by sent records.
-  export_errors?: string; // Failed export batches (encode/send/deadline).
+  export_errors?: string; // Failed export batches (encode/send); transient ones do not stop the worker.
+  export_backlog_flows?: number; // Records retained for retry after transient send failures.
+  export_dropped_flows?: string; // Records discarded because the retry backlog overflowed.
+  last_export_error?: string; // Latest export send failure, retained after recovery.
+  last_export_error_at?: Timestamp;
+  captured_packets?: string; // Frames read from the capture socket, before sampling.
+  accounted_packets?: string; // Sampled packets added to flows.
+  collector_excluded_packets?: string; // UDP to the collector, skipped to avoid a feedback loop.
   excluded_packets?: number;
   filtered_packets?: number;
   malformed_packets?: number;
@@ -9720,6 +9757,7 @@ interface DHCPRelayStatistics {
     restart_count?: number;
     error?: string;
     last_error?: string;
+    last_error_at?: Timestamp;
   };
   interfaces: {
     interface: string;

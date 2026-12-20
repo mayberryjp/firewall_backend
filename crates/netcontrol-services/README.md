@@ -42,7 +42,8 @@ These are worker states, not external daemon states; there is no `pid` field.
 `state: error` with `retrying: true` means the supervisor is alive and recovering,
 not that the requested service was disabled. `restart_count` counts failed or
 unexpectedly completed attempts since supervisor creation; `last_error` retains
-the latest failure after recovery while the current `error` clears on readiness.
+the latest failure after recovery, with `last_error_at` (RFC 3339 UTC) recording
+when it was observed, while the current `error` clears on readiness.
 Configuration verification checks applied settings and owned active supervisors,
 not connectivity, delivery, samples or service health. Runtime unavailability
 does not block unrelated reads, apply, confirmation or rollback. Configuration
@@ -344,8 +345,11 @@ drift and durable transaction recovery safeguards remain enforced.
   `recvmmsg`, with at most 256 packets between maintenance checks. A readiness
   poll waits up to 10 ms only when no capture is ready; queued traffic is drained
   without the former unconditional 10 ms sleep. Each exporter requests a 4 MiB
-  socket receive buffer (Linux caps this at `net.core.rmem_max` and doubles the
-  accepted value for socket accounting) and uses at most 64 times `snaplen`
+  socket receive buffer with `SO_RCVBUFFORCE` (not capped by `net.core.rmem_max`;
+  falls back to the capped `SO_RCVBUF` with a warning if CAP_NET_ADMIN is
+  missing), reads back the granted size (the kernel doubles it, so 8 MiB when
+  fully granted), publishes it as `capture_buffer_bytes`, and uses at most 64
+  times `snaplen`
   bytes of userspace packet storage. Flow accounting uses ordered key, LRU and
   deadline trees, releasing nodes as flows leave instead of retaining peak
   hash-bucket capacity; the configured `max_flows` limit is unchanged.
@@ -365,11 +369,19 @@ drift and durable transaction recovery safeguards remain enforced.
   traffic. Both reset on worker restart (initially `"0"` and `true`); loss remains
   recorded across later loss-free polls and shutdown. Counters cover socket drops
   before application sampling/parsing/filtering and are read at the configured export-scan
-  interval. Capture/statistics socket errors and export failures remain fatal.
+  interval. Capture/statistics socket errors and non-transient export errors remain
+  fatal; collector/route send errors (`ECONNREFUSED`, `ENETUNREACH`, `EAGAIN`,
+  `ENOBUFS` and similar) keep the worker, flow table and capture socket, retain
+  unsent records in a bounded 65,536-record backlog, re-send templates and are
+  reported as `export_errors`, `last_export_error`/`last_export_error_at`,
+  `export_backlog_flows` and `export_dropped_flows`. `captured_packets`,
+  `accounted_packets` and `collector_excluded_packets` (exact strings) count
+  frames read, packets added to flows and collector-bound UDP skipped, so they
+  reconcile with excluded/filtered/malformed counts and the interface counters.
   Running does not verify collector delivery or loss-free capture.
   Per-instance export totals count successful UDP datagrams/payload bytes,
   flow records and the sampled observed packet/layer-3 byte totals they represent.
-  `export_errors` counts failed encode/send/deadline batches. Publish partial
+  `export_errors` counts failed encode/send batches. Publish partial
   successes and shutdown exports, reset on each execution attempt, and retain
   observations on failure/stop. New counters are exact decimal strings;
   `exported_flows` retains its numeric type. See the
@@ -378,17 +390,20 @@ drift and durable transaction recovery safeguards remain enforced.
   with template IDs 256/257 sent separately at startup and periodically, 64-bit counters,
   protocol/ports/flags/TOS/timestamps, and sampling interval/algorithm elements.
   IPFIX sequence counts data records, and
-  IPFIX timestamps are epoch milliseconds. Unsupported families, fragments,
-  and IPv6 jumbograms are excluded/flagged in status rather than misparsed.
+  IPFIX timestamps are epoch milliseconds. Unsupported families, non-first fragments,
+  and IPv6 jumbograms are excluded/flagged in status rather than misparsed; first
+  fragments are exported with their own length. Capture requires an
+  Ethernet-framed interface (WireGuard/tunnel/PPP devices are rejected) and
+  `snaplen` of at least 128.
   V1/v9 are rejected. V5 uses a 24-byte header, 48-byte records and TCP flags
   at record offset 37. Byte fitting uses `max_message_size` (default 1200,
   range 132..65,507 UDP payload bytes) and the connected route PMTU less IP/UDP
   headers, with a logged 512-byte total-packet fallback for unknown MTU.
   Linux disables fragmentation. `EMSGSIZE` reduces the budget and re-batches
   unsent records without replaying successes, within the two-second deadline;
-  unfit records/templates and other failures are explicit errors.
+  unfit records/templates and other non-transient failures are explicit errors.
   IPFIX sends two separate 132-byte initial template messages, then one every
-  600 seconds or 20 successful data messages, including idle refreshes.
+  60 seconds or 20 successful data messages, including idle refreshes.
   Ordinary data messages contain no templates. Template sends count UDP totals
   but not flows/sequence. V5's sampling header is zero at rate 1,
   otherwise packet-interval mode and the rate. IPFIX advertises the configured
@@ -516,7 +531,7 @@ Common enabled appliance row:
   Disabled rows contain only `interface` and `state: "disabled"`.
 * Exporter row: `name` instance identity, `scope: "managed"`, `state`,
   `started_at`, `export_version: 5|10`, `address_family: "ipv4"|"dual"`,
-  `fragments: "excluded"`, `capture_filter`, `sampling_rate` integer,
+  `fragments: "non_first_excluded"`, `capture_filter`, `sampling_rate` integer,
   `sampling_metadata: true`, configured `max_message_size` and current
   `message_size_limit` in UDP payload bytes; after collection, nonnegative integer
   `active_flows`, `exported_flows`, `excluded_packets`, `filtered_packets`,

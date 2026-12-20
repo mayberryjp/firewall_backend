@@ -2205,7 +2205,7 @@ fn softflowd_all_fields_and_timeout_limits_are_validated() {
             0 => s.export_version = 8,
             1 => s.sampling_rate = 0,
             2 => s.max_flows = 1000001,
-            3 => s.snaplen = 63,
+            3 => s.snaplen = 127,
             4 => s.capture_filter = "tcp\nudp".into(),
             5 => s.collector = "host.invalid:9995".into(),
             6 => {
@@ -2224,7 +2224,26 @@ fn softflowd_all_fields_and_timeout_limits_are_validated() {
         }
         assert!(bad.validate().is_err(), "case {change}");
     }
+    let mut boundary = c.clone();
+    boundary.softflowd[0].snaplen = 128;
+    boundary.validate().unwrap();
 }
+#[test]
+fn flow_exporters_reject_managed_wireguard_interfaces() {
+    let mut config: Config = serde_json::from_value(json!({
+        "interfaces":[{"name":"wg0","kind":"wireguard","role":"wan","mtu":1420,"up":true,
+            "addresses":[],"wireguard":{"key_ref":"wg-key","listen_port":51820,"peers":[]}}],
+        "softflowd":[{"name":"tunnel","enabled":true,"interface":"wg0","collector":"192.0.2.100:2055",
+            "export_version":10,"sampling_rate":1,"max_flows":100,"snaplen":128,
+            "promiscuous":false,"timeouts":{}}]
+    }))
+    .unwrap();
+    let error = config.validate().unwrap_err().to_string();
+    assert!(error.contains("Ethernet-framed"), "{error}");
+    config.softflowd[0].interface = "eno1".into();
+    config.validate().unwrap();
+}
+
 #[test]
 fn rps_requires_canonical_masks_and_managed_ethernet_parents() {
     let mut config: Config = serde_json::from_value(serde_json::json!({

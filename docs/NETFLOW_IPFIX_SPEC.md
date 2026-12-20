@@ -99,7 +99,7 @@ Path: `config.softflowd[]` inside the complete configuration of
 | `sampling_rate` | integer | yes | 1..1,000,000; v5 maximum 16,383. `1` = unsampled. Limits also apply to disabled entries; invalid integers return `422` |
 | `max_message_size` | integer | no | Default **1200**; 132..65,507 UDP payload bytes, including protocol headers/sets/padding. Actual budget is also constrained by route PMTU; disabled entries validate too |
 | `max_flows` | integer | yes | 1..1,000,000 concurrent flows held in memory |
-| `snaplen` | integer | yes | 64..65,535 bytes captured per packet |
+| `snaplen` | integer | yes | 128..65,535 bytes captured per packet. At least the headers up to the TCP flags (Ethernet, two VLAN tags, IPv4 options or IPv6 headers) must fit; TCP options and payload need not |
 | `promiscuous` | boolean | yes | Adds packet-socket promiscuous membership on the interface |
 | `capture_filter` | string | no | Exactly `""`, `ip`, `ip6`, `tcp`, `udp`, `icmp` or `icmp6`; anything else is rejected (this is not BPF). Omitted from responses when empty |
 | `timeouts` | object | no | Keys `general`, `tcp`, `tcp.rst`, `tcp.fin`, `udp`, `icmp`, `maxlife`, `expint`; integer seconds 0..604,800; `general` must be >= 1. Defaults to `{}` |
@@ -171,9 +171,15 @@ interface SoftflowdConfig {
 - **Layers.** Ethernet with up to two VLAN tags (802.1Q/802.1ad), IPv4, IPv6
   (extension headers walked, at most 8), TCP, UDP, ICMP, ICMPv6. Other protocols are
   recorded with zero ports.
-- **Excluded packets.** IPv4 fragments, IPv6 fragment headers, IPv6 jumbograms,
-  non-IP frames and, for versions 1 and 5, all IPv6. They are counted, not
-  guessed (section 5).
+- **Excluded packets.** Non-first IPv4 and IPv6 fragments (offset above 0), IPv6
+  jumbograms, non-IP frames and, for versions 1 and 5, all IPv6. They are counted,
+  not guessed (section 5). A **first** fragment (offset 0) carries the transport
+  header and is exported like any packet, with ports and the fragment's own IP
+  length; the following fragments are excluded, so bytes and packets of a
+  fragmented datagram are undercounted. The interface must be Ethernet-framed
+  (ARP hardware type Ethernet or loopback); WireGuard, tunnel and PPP devices carry
+  raw IP and are rejected (a managed WireGuard interface at validation, any other
+  non-Ethernet device when the worker starts).
 - **Sampling.** Deterministic selection of every Nth received frame before
   parsing and filtering; N=1 is unsampled. The selection phase persists across
   receive batches and resets on worker execution. Counters describe only
@@ -217,8 +223,25 @@ Export packets are fitted by serialized bytes, not a fixed record count. Due
 records export immediately, splitting into complete records within the effective
 message budget; no batch-fill timer is added. UDP writes are
 nonblocking, without the former per-write 250 ms wait. A normal batch has a
-two-second local-send deadline; encode/send/deadline failure puts the worker in
-`error` (section 5). Local send success does not prove collector delivery.
+two-second local-send deadline; reaching it defers the rest of the batch to the
+next pass without counting an error. Local send success does not prove collector
+delivery.
+
+Collector and route problems do not stop the worker. A send that fails with a
+transient error (`ECONNREFUSED`, which a connected UDP socket reports after the
+collector answered ICMP port-unreachable, `EAGAIN`, `ENOBUFS`, `ENOMEM`,
+`ENETUNREACH`, `EHOSTUNREACH`, `EHOSTDOWN`, `ENETDOWN`, `ENOTCONN`, `ECONNRESET`,
+`EPERM` or `EINTR`) is counted once in `export_errors`, recorded in
+`last_export_error`/`last_export_error_at`, and the unsent records are kept in a
+bounded retry backlog (65,536 records; the oldest are discarded and counted in
+`export_dropped_flows` beyond that). Capture, the flow table and the observation
+domain continue. New records join the backlog while retries are paused, and the
+backlog is retried one second after a failure. IPFIX templates are sent again
+(two copies) before the next data after a failure, because the collector may have
+restarted. Other errors (encoding errors, an unfit record or template, short writes,
+`EMSGSIZE` that cannot be recovered) remain fatal and put the worker in `error`
+(section 5). Datagrams that leave the host but are lost afterwards are not
+detected.
 
 Capacity and counter-overflow expirations are coalesced at the end of the current
 receive batch (up to 64 frames), with at most 64 pending records, then split into
@@ -307,9 +330,11 @@ single-family maxima are 24 v5, 22 IPFIX IPv4 or 15 IPFIX IPv6 records.
 The 64-record maintenance bound is not a protocol record-count ceiling.
 
 IPFIX sends **two separate initial template-only datagrams**, each 132 bytes.
-It then sends one refresh after **600 seconds or 20 successfully sent data
+It then sends one refresh after **60 seconds or 20 successfully sent data
 datagrams**, whichever comes first, including idle periods independently of
-`expint`. Both limits are fixed implementation policy, not configurable fields.
+`expint`, so a collector that restarts or missed a template recovers within a
+minute. Both limits are fixed implementation policy, not configurable fields.
+Templates are also re-sent after a transient send failure (see above).
 No template withdrawals are sent. Template datagrams do not advance sequence
 or flow totals, but do count successful UDP packets/payload bytes. UDP can lose
 or reorder templates relative to data; receivers must cache definitions and
@@ -323,8 +348,9 @@ The effective payload budget is the lesser of configured `max_message_size`
 and the connected socket's kernel route PMTU minus 28 bytes for IPv4/UDP or
 48 for IPv6/UDP. The kernel route value is an upper bound, not evidence of
 end-to-end delivery. A reported unknown MTU uses a logged **512-byte total IP
-packet** fallback (484 IPv4 / 464 IPv6 payload bytes); unexpected query errors
-are explicit failures. Linux IPv4 uses `IP_PMTUDISC_DO`; IPv6 uses
+packet** fallback (484 IPv4 / 464 IPv6 payload bytes). A failed route-MTU query
+is logged once and keeps the current budget; a missing route then surfaces as a
+transient send error. Linux IPv4 uses `IP_PMTUDISC_DO`; IPv6 uses
 `IPV6_PMTUDISC_DO` plus `IPV6_DONTFRAG`. The exporter does not fragment datagrams.
 
 Before each send the budget is rechecked and can only decrease during an
@@ -332,9 +358,11 @@ execution. On `EMSGSIZE`, refresh the route bound and constrain the budget
 strictly below the failed payload length, then re-encode/re-batch **only unsent
 records** within the existing two-second deadline. Already-sent records and
 sequence/counters are not replayed. Recovered errors are logged but do not count
-as failed batches. An unfit single record/template, other send/query error or
-deadline expiry fails explicitly and increments `export_errors` once.
-Retry supervision recreates the session; it does not replay failed flow records.
+as failed batches. An unfit single record/template, an unrecoverable `EMSGSIZE`
+or another non-transient send error fails explicitly and increments
+`export_errors` once. Transient send errors and deadline expiry are retried as
+described under Expiry and export and do not stop the worker.
+Retry supervision after a fatal failure recreates the session; it does not replay failed flow records.
 The configuration minimum 132 fits both templates and one data record; an
 actual learned budget below that may make IPFIX operation impossible.
 
@@ -369,14 +397,19 @@ interface SoftflowdStatus {
   scope?: "managed";
   export_version?: 5 | 10;
   address_family?: "ipv4" | "dual";   // ipv4 when IPv6 is off or version is 5
-  fragments?: "excluded";
+  fragments?: "non_first_excluded";
   capture_filter?: string;
   sampling_rate?: number;
   sampling_metadata?: boolean;        // true for supported exporters
   max_message_size?: number;          // configured UDP payload cap
   message_size_limit?: number;        // current effective UDP payload budget
+  capture_buffer_bytes?: number;      // kernel-granted capture socket receive buffer (8388608 = full grant)
   started_at?: string;                // RFC 3339, when the worker became running
   error?: string;
+  last_error?: string;               // latest worker failure, retained after recovery
+  last_error_at?: string;            // RFC 3339 UTC time last_error was observed
+  retrying?: boolean;
+  restart_count?: number;            // failed attempts since supervisor creation
   dropped_packets?: string;           // exact decimal string
   statistics_complete?: boolean;
   active_flows?: number;              // flows currently in the table
@@ -385,12 +418,27 @@ interface SoftflowdStatus {
   exported_bytes?: string;            // successful UDP payload bytes
   exported_flow_packets?: string;     // sampled observed packets in successfully sent records
   exported_flow_bytes?: string;       // sampled observed layer-3 bytes in successfully sent records
-  export_errors?: string;             // failed export batches (encode/send/deadline)
+  export_errors?: string;             // failed export batches (encode/send); transient ones do not stop the worker
+  export_backlog_flows?: number;      // records retained for retry after transient send failures
+  export_dropped_flows?: string;      // records discarded because the retry backlog overflowed
+  last_export_error?: string;         // latest export send failure, retained after recovery
+  last_export_error_at?: string;      // RFC 3339 UTC time of last_export_error
+  captured_packets?: string;          // frames read from the capture socket (before sampling)
+  accounted_packets?: string;         // sampled packets added to flows
+  collector_excluded_packets?: string; // UDP to the collector, skipped to avoid a feedback loop
   excluded_packets?: number;          // selected packets excluded (see section 3)
   filtered_packets?: number;          // selected packets rejected by the filter
   malformed_packets?: number;         // selected packets that failed parsing
 }
 ```
+
+Packets-seen reconciliation: with `sampling_rate` 1 and no kernel drops,
+`captured_packets = accounted_packets + collector_excluded_packets +
+excluded_packets + filtered_packets + malformed_packets`. With sampling N, the
+right side covers about one frame in N, so compare `captured_packets / N`.
+`captured_packets` can be compared with the interface's own packet counters to
+tell capture loss from export or collector loss. These counters refresh at the
+scan interval (`expint`).
 
 Only a row whose worker exists (running, or failed with `error`) carries the static
 fields; an enabled instance with no worker is just `{name, state: "stopped"}` and a
@@ -410,8 +458,9 @@ shutdown flushing. Count only complete successful local UDP sends.
 UDP/IP/link headers. `exported_flow_packets` and `exported_flow_bytes` sum the
 sampled observed packet/layer-3 byte values in successfully sent records without scaling;
 active unexported flows are not included. `export_errors`
-increments once for a failed export batch (not once per unsent record); the error
-still propagates to the worker supervisor. Totals saturate at u64 maximum.
+increments once for a failed export batch (not once per unsent record). Transient
+send errors are retried without stopping the worker; only non-transient errors
+still propagate to the worker supervisor. Totals saturate at u64 maximum.
 Each instance has independent counters. A successful send is local socket
 acceptance, **not collector acknowledgement or receipt**. Error/stopped rows
 retain their last export totals until the next execution resets them; unavailable,
@@ -440,11 +489,16 @@ readability with a 10 ms maximum wait instead of sleeping between batches;
 already-queued traffic wakes it immediately. Userspace packet storage is bounded
 at 64 times `snaplen` bytes per exporter.
 
-Each exporter requests a 4 MiB socket receive buffer. Linux caps the request at
-`net.core.rmem_max` and doubles the accepted value for socket memory accounting.
-On hosts with a lower limit, operators can review that sysctl and raise it to at
-least 4,194,304 bytes before restarting exporters if the memory budget permits.
-The daemon does not modify host sysctls. Buffering absorbs bursts, not sustained
+Each exporter requests a 4 MiB socket receive buffer with `SO_RCVBUFFORCE`, which
+is not capped by `net.core.rmem_max` (212992 by default); the daemon needs
+CAP_NET_ADMIN, which it already holds for native networking. If the forced
+request is refused, the plain `SO_RCVBUF` request is used, which Linux caps at
+`rmem_max`, and a warning is logged. The kernel doubles the accepted value for
+socket memory accounting, so a full grant reads back as 8,388,608 bytes. The
+size actually granted is read back and published as `capture_buffer_bytes`; a
+value below 8,388,608 means the buffer was capped. Each exporter can therefore
+hold up to that much kernel socket memory (at most 16 exporters). The daemon does
+not modify host sysctls. Buffering absorbs bursts, not sustained
 overload: capture and export still share a thread, so CPU contention and export
 work can still produce drops despite bounded expiry/nonblocking writes.
 Application sampling reduces parsing/accounting work but does not reduce
@@ -486,9 +540,11 @@ without a running worker are unknown (not zero). See
 - **Collector reachability is the operator's job.** The collector needs a route from
   the appliance, and any firewall in front of it must allow the UDP port. The
   appliance does not check that anything is listening.
-- **Worker failures** (interface missing, bind/socket, capture or export error)
+- **Worker failures** (interface missing or not Ethernet-framed, bind/socket,
+  capture error, or a non-transient export error)
   are explicitly reported by the service supervisor, which retries worker
-  preparation/execution with bounded backoff. A failed worker can fail
+  preparation/execution with bounded backoff. Collector and route send errors are
+  not worker failures; see Expiry and export. A failed worker can fail
   verification and block confirmation; a running/recovered worker still does not
   prove collector delivery. Retrying recreates sockets and starts a fresh flow
   cache, counters and observation domain; it does **not** replay failed exports.
@@ -515,7 +571,7 @@ without a running worker are unknown (not zero). See
   collector per instance.
 - Persistent counters or flow caches across restarts; historical or aggregated flow
   data; a flow-query API. The appliance exports flows, it does not store them.
-- Fragments and jumbograms (counted as excluded).
+- Later (non-first) fragments and jumbograms (counted as excluded).
 
 ## 8. UI guidance
 
@@ -561,12 +617,15 @@ without a running worker are unknown (not zero). See
     rejection, including disabled entries. Verify exact byte sizes and
     mixed-family Set overhead without splitting a record.
 11. Observe two startup template copies, data without templates, and refreshes
-    at 600 seconds or 20 data datagrams. Count templates as UDP totals only,
+    at 60 seconds or 20 data datagrams. Count templates as UDP totals only,
     including idle refresh; recover missing templates in the receiver cache.
+    With the collector refusing connections, verify the worker stays running
+    with `export_errors`/`last_export_error`, and that templates and retained
+    flows arrive once the collector listens again.
 12. Reduce a disposable route MTU between budgeting and send; verify actual
     IPv4/IPv6 `EMSGSIZE`, re-batching, exact delivered records/sequence/counters,
     IPv4 DF and no fragments in captured wire packets. Also verify minimum-size,
-    unrecovered send errors and bounded recovery failure.
+    unrecoverable send errors and bounded recovery failure.
 
 Backend validation for this feature (protocol encoders, IPv6 parsing, filters,
 timeouts, sampling, drops, real capture and export in a disposable namespace) is in

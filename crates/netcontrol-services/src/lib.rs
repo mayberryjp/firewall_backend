@@ -451,7 +451,7 @@ impl Services {
             }
             for f in c.softflowd.iter().filter(|f| f.enabled) {
                 let config = f.clone();
-                self.insert(&format!("flow:{}",f.name),managed.clone(),                                json!({"name":f.name,"scope":"managed","export_version":f.export_version,"address_family":if !ipv6_enabled || f.export_version==5{"ipv4"}else{"dual"},"fragments":"excluded","capture_filter":f.capture_filter,"sampling_rate":f.sampling_rate,"sampling_metadata":true,"max_message_size":f.max_message_size}),move||flow::prepare(config.clone(),ipv6_enabled))?;
+                self.insert(&format!("flow:{}",f.name),managed.clone(),                                json!({"name":f.name,"scope":"managed","export_version":f.export_version,"address_family":if !ipv6_enabled || f.export_version==5{"ipv4"}else{"dual"},"fragments":"non_first_excluded","capture_filter":f.capture_filter,"sampling_rate":f.sampling_rate,"sampling_metadata":true,"max_message_size":f.max_message_size}),move||flow::prepare(config.clone(),ipv6_enabled))?;
             }
             for m in c
                 .gateway_monitors
@@ -617,7 +617,7 @@ impl Services {
             let row=self.row_with_snapshot(&format!("gateway:{}",m.name),m.enabled,json!({"name":m.name}),snapshot);
             let mut stats=row.get("statistics").cloned().unwrap_or_else(||json!({"name":m.name,"process_state":row["state"],"sample_status":if m.enabled {"warming_up"}else{"disabled"},"health":"unknown","started_at":row["started_at"],"collected_at":null,"health_changed_at":null,"last_success_at":null,"sent":0,"received":0,"lost":0,"pending":0,"variation_pairs":0,"loss_percent":null,"rtt_min_ms":null,"rtt_max_ms":null,"rtt_avg_ms":null,"rtt_stddev_ms":null,"rtt_p50_ms":null,"rtt_p95_ms":null,"rtt_variation_ms":null}));
             stats["process_state"]=row["state"].clone();
-            for key in ["retrying", "restart_count", "last_error"] {
+            for key in ["retrying", "restart_count", "last_error", "last_error_at"] {
                 if let Some(value) = row.get(key) {
                     stats[key] = value.clone();
                 }

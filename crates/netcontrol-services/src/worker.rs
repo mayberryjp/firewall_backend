@@ -178,6 +178,7 @@ impl Worker {
                         Ok(()) => "service worker exited unexpectedly".to_owned(),
                         Err(error) => format!("{error:#}"),
                     };
+                    let failed_at = now();
                     restart_count = restart_count.saturating_add(1);
                     if attempt.elapsed() >= Duration::from_secs(60) {
                         delay = Duration::from_secs(1);
@@ -193,6 +194,7 @@ impl Worker {
                         s["state"] = json!("error");
                         s["error"] = json!(text);
                         s["last_error"] = json!(text);
+                        s["last_error_at"] = json!(failed_at);
                         s["retrying"] = json!(true);
                         s["restart_count"] = json!(restart_count);
                         if s.get("sample_status").is_some() {
@@ -529,6 +531,18 @@ mod tests {
             worker.snapshot()["last_error"],
             "injected connectivity failure"
         );
+        let rfc3339 = &time::format_description::well_known::Rfc3339;
+        let failed_at = time::OffsetDateTime::parse(
+            worker.snapshot()["last_error_at"]
+                .as_str()
+                .expect("last_error_at is retained with last_error"),
+            rfc3339,
+        )
+        .expect("last_error_at is RFC 3339");
+        let started_at =
+            time::OffsetDateTime::parse(worker.snapshot()["started_at"].as_str().unwrap(), rfc3339)
+                .unwrap();
+        assert!(started_at >= failed_at);
         worker.shutdown().unwrap();
     }
 }

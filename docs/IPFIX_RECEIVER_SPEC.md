@@ -163,8 +163,9 @@ keyed only by 256/257 or only by the observation domain.
 
 The receiver MUST cache templates from separate template-only datagrams and
 decode later Data Sets against that session/domain cache. Two separate initial
-copies are sent, then one refresh every **600 seconds or 20 successful data
-datagrams**, whichever comes first, including idle periods. No withdrawals are
+copies are sent, then one refresh every **60 seconds or 20 successful data
+datagrams**, whichever comes first, including idle periods. Templates are also
+re-sent (two copies) after a transient send failure. No withdrawals are
 emitted. Identical refreshes and repeated sequence values are normal.
 
 Joining mid-stream, lost initial templates and reordering can leave data
@@ -172,7 +173,7 @@ undecodable. The receiver MUST report unknown-template data explicitly; it
 SHOULD either drop it with a counter or keep a bounded orphan queue until a
 refresh, never guess a schema or reuse another session's template. Expire
 cached state on a receiver-managed bounded policy with adequate margin beyond
-600 seconds and expected jitter/loss (for example 1800 seconds). Data receipt
+60 seconds and expected jitter/loss (for example 300 seconds). Data receipt
 alone is not a template refresh. The exporter cannot guarantee UDP ordering
 or request receiver acknowledgements.
 
@@ -275,8 +276,9 @@ Operators SHOULD use distinct collector ports per capture instance when stable
 interface attribution is required; observation domains are not stable labels.
 Traffic captured on multiple interfaces can be counted more than once.
 
-Fragments, IPv6 jumbograms, non-IP frames, capture-filter exclusions and kernel
-capture drops are not recovered in these records. There is no IPFIX field
+Later (non-first) fragments, IPv6 jumbograms, non-IP frames, capture-filter exclusions and kernel
+capture drops are not recovered in these records. A first fragment is exported
+with its own length, so fragmented datagrams are undercounted. There is no IPFIX field
 reporting capture completeness or drop count. UDP sequence continuity therefore
 MUST NOT be presented as proof of complete traffic accounting. Appliance runtime
 drop statistics are a separate API, not part of this wire protocol.
@@ -296,7 +298,7 @@ caches, queues and processing work so malformed or excessive input cannot
 consume unlimited receiver resources.
 
 No data records during an idle period is normal: data export follows flow
-expiry, while template-only messages continue every 600 seconds. A lack of
+expiry, while template-only messages continue every 60 seconds. A lack of
 received templates is diagnostic evidence, not proof of exporter failure;
 a running exporter or recent message does not prove loss-free capture.
 

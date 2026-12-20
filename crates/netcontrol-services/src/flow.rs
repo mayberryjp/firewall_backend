@@ -66,6 +66,55 @@ trait DatagramSender {
     fn reduce_limit(&mut self, failed_size: usize) -> Result<()>;
 }
 
+/// Unsent records kept for retry after a transient send failure, so a collector or
+/// route outage does not discard flow state. Beyond this the oldest records are dropped.
+#[cfg(any(target_os = "linux", test))]
+const EXPORT_BACKLOG_RECORDS: usize = 65_536;
+#[cfg(any(target_os = "linux", test))]
+const EXPORT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(any(target_os = "linux", test))]
+const TEMPLATE_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The per-call local-send deadline was reached; remaining records are retried next pass.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+struct ExportDeadline;
+#[cfg(any(target_os = "linux", test))]
+impl std::fmt::Display for ExportDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("flow export batch exceeded two-second deadline")
+    }
+}
+#[cfg(any(target_os = "linux", test))]
+impl std::error::Error for ExportDeadline {}
+
+/// Send errors that describe the collector or route, not this process: the exporter keeps
+/// its flow table and capture socket and retries instead of failing the worker.
+#[cfg(any(target_os = "linux", test))]
+fn transient_send_error(error: &anyhow::Error) -> bool {
+    error
+        .root_cause()
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        .is_some_and(|code| {
+            [
+                libc::ECONNREFUSED,
+                libc::ECONNRESET,
+                libc::EAGAIN,
+                libc::ENOBUFS,
+                libc::ENOMEM,
+                libc::ENETUNREACH,
+                libc::EHOSTUNREACH,
+                libc::EHOSTDOWN,
+                libc::ENETDOWN,
+                libc::ENOTCONN,
+                libc::EPERM,
+                libc::EINTR,
+            ]
+            .contains(&code)
+        })
+}
+
 #[cfg(any(target_os = "linux", test))]
 struct ExportSession<S> {
     sender: S,
@@ -77,6 +126,12 @@ struct ExportSession<S> {
     template_refreshed: Option<std::time::Instant>,
     data_messages: u32,
     counters: ExportCounters,
+    backlog: Vec<(Key, Flow)>,
+    backlog_limit: usize,
+    dropped_flows: u64,
+    retry_at: Option<std::time::Instant>,
+    failing: bool,
+    last_error: Option<(String, String)>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -93,19 +148,58 @@ impl<S: DatagramSender> ExportSession<S> {
             template_refreshed: None,
             data_messages: 0,
             counters: ExportCounters::default(),
+            backlog: Vec::new(),
+            backlog_limit: EXPORT_BACKLOG_RECORDS,
+            dropped_flows: 0,
+            retry_at: None,
+            failing: false,
+            last_error: None,
         })
     }
 
     fn publish(&mut self, status: &mut serde_json::Value) {
         self.counters.publish(status);
+        status["export_backlog_flows"] = serde_json::json!(self.backlog.len());
+        status["export_dropped_flows"] = serde_json::json!(self.dropped_flows.to_string());
+        if let Some((message, at)) = &self.last_error {
+            status["last_export_error"] = serde_json::json!(message);
+            status["last_export_error_at"] = serde_json::json!(at);
+        }
+    }
+
+    fn retry_due(&self, now: std::time::Instant) -> bool {
+        !self.backlog.is_empty() && self.retry_at.is_none_or(|at| now >= at)
     }
 
     fn check_deadline(begin: std::time::Instant) -> Result<()> {
-        ensure!(
-            begin.elapsed() < std::time::Duration::from_secs(2),
-            "flow export batch exceeded two-second deadline"
-        );
+        if begin.elapsed() >= std::time::Duration::from_secs(2) {
+            return Err(ExportDeadline.into());
+        }
         Ok(())
+    }
+
+    /// Records a transient failure; the collector may have restarted, so templates are re-sent.
+    fn note_failure(&mut self, error: &anyhow::Error) {
+        self.counters.errors = self.counters.errors.saturating_add(1);
+        self.last_error = Some((format!("{error:#}"), super::worker::now()));
+        self.retry_at = Some(std::time::Instant::now() + EXPORT_RETRY_DELAY);
+        if self.version == 10 {
+            self.template_refreshed = None;
+            self.data_messages = 0;
+        }
+        if !self.failing {
+            self.failing = true;
+            tracing::warn!(%error, "flow export send failed; retaining unsent records and retrying");
+        }
+    }
+
+    fn requeue(&mut self, mut unsent: Vec<(Key, Flow)>) {
+        self.backlog.append(&mut unsent);
+        if self.backlog.len() > self.backlog_limit {
+            let excess = self.backlog.len() - self.backlog_limit;
+            self.backlog.drain(..excess);
+            self.dropped_flows = self.dropped_flows.saturating_add(excess as u64);
+        }
     }
 
     fn recover_size(&mut self, size: usize) -> Result<()> {
@@ -127,7 +221,7 @@ impl<S: DatagramSender> ExportSession<S> {
         if self.version != 10
             || (self
                 .template_refreshed
-                .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(600))
+                .is_some_and(|last| now.duration_since(last) < TEMPLATE_REFRESH)
                 && self.data_messages < 20)
         {
             return Ok(());
@@ -166,60 +260,109 @@ impl<S: DatagramSender> ExportSession<S> {
     }
 
     fn maintain_at(&mut self, now: std::time::Instant) -> Result<()> {
-        let result = self.refresh_inner(now, std::time::Instant::now());
-        if result.is_err() {
-            self.counters.errors = self.counters.errors.saturating_add(1);
+        match self.refresh_inner(now, std::time::Instant::now()) {
+            Ok(()) => Ok(()),
+            Err(error) if transient_send_error(&error) => {
+                self.note_failure(&error);
+                Ok(())
+            }
+            Err(error) => {
+                self.counters.errors = self.counters.errors.saturating_add(1);
+                Err(error)
+            }
         }
-        result
     }
 
+    /// Sends `batch` after any retained records. Transient send failures keep the unsent
+    /// records for a later pass and return `Ok`; only unrecoverable errors are returned.
     fn export(&mut self, batch: &[(Key, Flow)]) -> Result<()> {
-        let begin = std::time::Instant::now();
-        let result = (|| {
-            let mut offset = 0;
-            while offset < batch.len() {
-                Self::check_deadline(begin)?;
-                self.refresh_inner(std::time::Instant::now(), begin)?;
-                let limit = self.sender.limit()?;
-                let count = record_batch_len(&batch[offset..], self.version, limit)?;
-                let chunk = &batch[offset..offset + count];
-                let uptime = self.start.elapsed().as_millis() as u32;
-                let epoch = std::time::SystemTime::now();
-                let packet = if self.version == 5 {
-                    v5(chunk, uptime, self.sequence, epoch, self.sampling, limit)?
-                } else {
-                    ipfix_data(
-                        chunk,
-                        uptime,
-                        self.sequence,
-                        epoch,
-                        self.sampling,
-                        self.domain,
-                        limit,
-                    )?
-                };
-                match self.sender.send(&packet) {
-                    Ok(n) => {
-                        ensure!(n == packet.len(), "short flow export UDP write");
-                        self.counters.sent(chunk, n);
-                        self.sequence = self.sequence.wrapping_add(count as u32);
-                        if self.version == 10 {
-                            self.data_messages += 1;
-                        }
-                        offset += count;
-                    }
-                    Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => {
-                        self.recover_size(packet.len())?;
-                    }
-                    Err(error) => return Err(error).context("flow export UDP send"),
-                }
-            }
-            self.refresh_inner(std::time::Instant::now(), begin)
-        })();
-        if result.is_err() {
-            self.counters.errors = self.counters.errors.saturating_add(1);
+        if self
+            .retry_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+        {
+            self.requeue(batch.to_vec());
+            return Ok(());
         }
-        result
+        let begin = std::time::Instant::now();
+        let mut records = std::mem::take(&mut self.backlog);
+        records.extend_from_slice(batch);
+        let packets_before = self.counters.packets;
+        let mut sent = 0;
+        match self.send_records(&records, &mut sent, begin) {
+            Ok(()) => {
+                if self.failing && self.counters.packets > packets_before {
+                    self.failing = false;
+                    self.retry_at = None;
+                    tracing::info!("flow export send recovered");
+                }
+                Ok(())
+            }
+            Err(error)
+                if error
+                    .root_cause()
+                    .downcast_ref::<ExportDeadline>()
+                    .is_some() =>
+            {
+                self.requeue(records.split_off(sent));
+                self.retry_at = None;
+                Ok(())
+            }
+            Err(error) if transient_send_error(&error) => {
+                self.note_failure(&error);
+                self.requeue(records.split_off(sent));
+                Ok(())
+            }
+            Err(error) => {
+                self.counters.errors = self.counters.errors.saturating_add(1);
+                Err(error)
+            }
+        }
+    }
+
+    fn send_records(
+        &mut self,
+        records: &[(Key, Flow)],
+        sent: &mut usize,
+        begin: std::time::Instant,
+    ) -> Result<()> {
+        while *sent < records.len() {
+            Self::check_deadline(begin)?;
+            self.refresh_inner(std::time::Instant::now(), begin)?;
+            let limit = self.sender.limit()?;
+            let count = record_batch_len(&records[*sent..], self.version, limit)?;
+            let chunk = &records[*sent..*sent + count];
+            let uptime = self.start.elapsed().as_millis() as u32;
+            let epoch = std::time::SystemTime::now();
+            let packet = if self.version == 5 {
+                v5(chunk, uptime, self.sequence, epoch, self.sampling, limit)?
+            } else {
+                ipfix_data(
+                    chunk,
+                    uptime,
+                    self.sequence,
+                    epoch,
+                    self.sampling,
+                    self.domain,
+                    limit,
+                )?
+            };
+            match self.sender.send(&packet) {
+                Ok(n) => {
+                    ensure!(n == packet.len(), "short flow export UDP write");
+                    self.counters.sent(chunk, n);
+                    self.sequence = self.sequence.wrapping_add(count as u32);
+                    if self.version == 10 {
+                        self.data_messages += 1;
+                    }
+                    *sent += count;
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => {
+                    self.recover_size(packet.len())?;
+                }
+                Err(error) => return Err(error).context("flow export UDP send"),
+            }
+        }
+        self.refresh_inner(std::time::Instant::now(), begin)
     }
 }
 
@@ -237,6 +380,7 @@ struct UdpSender {
     ipv6: bool,
     configured: usize,
     budget: usize,
+    mtu_query_failed: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -278,6 +422,7 @@ impl UdpSender {
             ipv6,
             configured,
             budget: configured,
+            mtu_query_failed: false,
         };
         sender.limit()?;
         Ok(sender)
@@ -290,7 +435,9 @@ impl DatagramSender for UdpSender {
         use std::{mem, os::fd::AsRawFd};
         let mut mtu = 0i32;
         let mut size = mem::size_of_val(&mtu) as libc::socklen_t;
-        crate::linux::check(unsafe {
+        // A missing route surfaces as a transient send error; a failed MTU query only keeps
+        // the budget already in force rather than failing the worker.
+        let queried = crate::linux::check(unsafe {
             libc::getsockopt(
                 self.socket.as_raw_fd(),
                 if self.ipv6 {
@@ -306,7 +453,15 @@ impl DatagramSender for UdpSender {
                 &mut mtu as *mut _ as *mut libc::c_void,
                 &mut size,
             )
-        })?;
+        });
+        if let Err(error) = queried {
+            if !self.mtu_query_failed {
+                self.mtu_query_failed = true;
+                tracing::warn!(%error, budget = self.budget, "flow export route MTU query failed; keeping the current payload budget");
+            }
+            return Ok(self.budget);
+        }
+        self.mtu_query_failed = false;
         ensure!(
             size as usize == mem::size_of_val(&mtu) && mtu >= 0,
             "invalid route MTU response"
@@ -529,6 +684,7 @@ pub(crate) fn parse(frame: &[u8]) -> Result<Option<(Key, u32, u8)>> {
             pos += 4;
         }
     }
+    let mut first_fragment = false;
     let (src, dst, proto, tos, ihl, size) = match kind {
         0x0800 => {
             ensure!(
@@ -541,9 +697,12 @@ pub(crate) fn parse(frame: &[u8]) -> Result<Option<(Key, u32, u8)>> {
                 ihl >= 20 && size >= ihl && frame.len() >= pos + ihl,
                 "invalid IPv4 length"
             );
-            if u16::from_be_bytes([frame[pos + 6], frame[pos + 7]]) & 0x3fff != 0 {
+            // Later fragments carry no transport header; a first fragment (offset 0) does.
+            let fragment = u16::from_be_bytes([frame[pos + 6], frame[pos + 7]]);
+            if fragment & 0x1fff != 0 {
                 return Ok(None);
             }
+            first_fragment = fragment & 0x2000 != 0;
             let src = IpAddr::V4(Ipv4Addr::new(
                 frame[pos + 12],
                 frame[pos + 13],
@@ -575,7 +734,18 @@ pub(crate) fn parse(frame: &[u8]) -> Result<Option<(Key, u32, u8)>> {
             let mut extensions = 0;
             while [0, 43, 60, 51, 44].contains(&proto) {
                 if proto == 44 {
-                    return Ok(None);
+                    ensure!(
+                        extensions < 8 && ihl + 8 <= size && frame.len() >= pos + ihl + 8,
+                        "short IPv6 fragment header"
+                    );
+                    if u16::from_be_bytes([frame[pos + ihl + 2], frame[pos + ihl + 3]]) >> 3 != 0 {
+                        return Ok(None);
+                    }
+                    first_fragment = true;
+                    proto = frame[pos + ihl];
+                    ihl += 8;
+                    extensions += 1;
+                    continue;
                 }
                 ensure!(
                     extensions < 8 && ihl + 2 <= size && frame.len() >= pos + ihl + 2,
@@ -605,9 +775,11 @@ pub(crate) fn parse(frame: &[u8]) -> Result<Option<(Key, u32, u8)>> {
     let mut flags = 0;
     let at = pos + ihl;
     if proto == 6 || proto == 17 {
+        // Only the ports (and TCP flags/UDP length) are read, so the options and payload
+        // need not fit in `snaplen`; the IP length still bounds the declared header.
+        let (declared, captured) = if proto == 6 { (20, 14) } else { (8, 8) };
         ensure!(
-            size >= ihl + if proto == 6 { 20 } else { 8 }
-                && frame.len() >= at + if proto == 6 { 20 } else { 8 },
+            size >= ihl + declared && frame.len() >= at + captured,
             "short transport header"
         );
         sport = u16::from_be_bytes([frame[at], frame[at + 1]]);
@@ -615,14 +787,15 @@ pub(crate) fn parse(frame: &[u8]) -> Result<Option<(Key, u32, u8)>> {
         if proto == 6 {
             let tcp_header = (frame[at + 12] >> 4) as usize * 4;
             ensure!(
-                tcp_header >= 20 && tcp_header <= size - ihl && frame.len() >= at + tcp_header,
-                "invalid/truncated TCP data offset"
+                tcp_header >= 20 && tcp_header <= size - ihl,
+                "invalid TCP data offset"
             );
             flags = frame[at + 13];
         } else {
             let udp_size = u16::from_be_bytes([frame[at + 4], frame[at + 5]]) as usize;
+            // The UDP length of a first fragment spans the following fragments.
             ensure!(
-                udp_size >= 8 && udp_size <= size - ihl,
+                udp_size >= 8 && (first_fragment || udp_size <= size - ihl),
                 "invalid UDP length"
             );
         }
@@ -853,6 +1026,65 @@ const CAPTURE_BATCH: usize = 64;
 #[cfg(target_os = "linux")]
 const CAPTURE_BUFFER_BYTES: i32 = 4 * 1024 * 1024;
 
+/// Requests a capture receive buffer and returns the size the kernel actually granted.
+/// SO_RCVBUF is silently capped by `net.core.rmem_max` (212992 by default), so the forced
+/// variant is tried first; it needs CAP_NET_ADMIN and falls back to the capped request.
+/// The kernel doubles the requested value for bookkeeping overhead, so the result is
+/// normally twice the request.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_capture_buffer(fd: std::os::fd::RawFd, requested: i32) -> Result<usize> {
+    use crate::linux as l;
+    if l::option(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &requested).is_err() {
+        l::option(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &requested)?;
+    }
+    let mut effective = 0i32;
+    let mut size = std::mem::size_of_val(&effective) as libc::socklen_t;
+    l::check(unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &mut effective as *mut _ as *mut libc::c_void,
+            &mut size,
+        )
+    })?;
+    ensure!(
+        effective > 0 && size as usize == std::mem::size_of_val(&effective),
+        "invalid capture receive buffer size"
+    );
+    Ok(effective as usize)
+}
+
+/// Capture frames are parsed as Ethernet; layer-3 devices (WireGuard, tunnels, PPP) deliver
+/// raw IP packets and would be misparsed, so they are rejected explicitly.
+#[cfg(any(target_os = "linux", test))]
+fn ethernet_framing(arp_hardware_type: u16) -> bool {
+    // ARPHRD_ETHER, and ARPHRD_LOOPBACK which is Ethernet-framed on Linux.
+    matches!(arp_hardware_type, 1 | 772)
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_ethernet_framing(interface: &str) -> Result<()> {
+    use crate::linux as l;
+    use std::os::fd::AsRawFd;
+    let fd = l::socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    ensure!(
+        interface.len() < request.ifr_name.len(),
+        "interface name is too long"
+    );
+    for (slot, byte) in request.ifr_name.iter_mut().zip(interface.bytes()) {
+        *slot = byte as _;
+    }
+    l::check(unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFHWADDR as _, &mut request) })?;
+    let hardware_type = unsafe { request.ifr_ifru.ifru_hwaddr.sa_family };
+    ensure!(
+        ethernet_framing(hardware_type),
+        "flow capture requires an Ethernet-framed interface; {interface} has ARP hardware type {hardware_type} (for example WireGuard and tunnel devices carry raw IP)"
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 struct CaptureBatch {
     buffers: Vec<Vec<u8>>,
@@ -952,13 +1184,17 @@ pub(crate) fn prepare(
         libc::SOCK_RAW,
         (libc::ETH_P_ALL as u16).to_be() as i32,
     )?;
-    l::option(
-        fd.as_raw_fd(),
-        libc::SOL_SOCKET,
-        libc::SO_RCVBUF,
-        &CAPTURE_BUFFER_BYTES,
-    )?;
+    let capture_buffer = set_capture_buffer(fd.as_raw_fd(), CAPTURE_BUFFER_BYTES)?;
+    if capture_buffer < 2 * CAPTURE_BUFFER_BYTES as usize {
+        tracing::warn!(
+            interface = %config.interface,
+            requested_bytes = CAPTURE_BUFFER_BYTES,
+            granted_bytes = capture_buffer,
+            "flow capture receive buffer is smaller than requested (net.core.rmem_max cap without CAP_NET_ADMIN); bursts may be dropped"
+        );
+    }
     let index = l::ifindex(&config.interface)?;
+    ensure_ethernet_framing(&config.interface)?;
     let mut address: libc::sockaddr_ll = unsafe { mem::zeroed() };
     address.sll_family = libc::AF_PACKET as u16;
     address.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
@@ -995,11 +1231,22 @@ pub(crate) fn prepare(
         let mut malformed = 0u64;
         let mut filtered = 0u64;
         let mut dropped = 0u64;
+        let mut captured = 0u64;
+        let mut accounted = 0u64;
+        let mut collector_excluded = 0u64;
         ctx.update(|s| {
             exports.publish(s);
             s["message_size_limit"] = serde_json::json!(exports.sender.budget);
+            s["capture_buffer_bytes"] = serde_json::json!(capture_buffer);
             s["dropped_packets"] = serde_json::json!("0");
             s["statistics_complete"] = serde_json::json!(true);
+            for field in [
+                "captured_packets",
+                "accounted_packets",
+                "collector_excluded_packets",
+            ] {
+                s[field] = serde_json::json!("0");
+            }
         });
         let mut last_flush = Instant::now();
         let mut draining = false;
@@ -1025,6 +1272,7 @@ pub(crate) fn prepare(
             );
             for _ in 0..4 {
                 let count = capture.receive(fd.as_raw_fd())?;
+                captured += count as u64;
                 for packet in 0..count {
                     if ctx.stopping() {
                         break;
@@ -1058,10 +1306,12 @@ pub(crate) fn prepare(
                     }
                     if key.proto == 17 && key.dst == collector.ip() && key.dport == collector.port()
                     {
+                        collector_excluded += 1;
                         continue;
                     }
                     let now = Instant::now();
                     let uptime = now.duration_since(start).as_millis() as u32;
+                    accounted += 1;
                     if let Some(item) = table.record(key, bytes, flags, now, uptime) {
                         pending.push(item);
                     }
@@ -1103,11 +1353,19 @@ pub(crate) fn prepare(
                     s["excluded_packets"] = serde_json::json!(ignored_ipv6);
                     s["filtered_packets"] = serde_json::json!(filtered);
                     s["malformed_packets"] = serde_json::json!(malformed);
+                    s["captured_packets"] = serde_json::json!(captured.to_string());
+                    s["accounted_packets"] = serde_json::json!(accounted.to_string());
+                    s["collector_excluded_packets"] =
+                        serde_json::json!(collector_excluded.to_string());
                 });
+            }
+            if exports.retry_due(Instant::now()) {
+                export(&[], &mut exports)?;
             }
             wait_for_capture(fd.as_raw_fd())?;
         }
         let shutdown = Instant::now();
+        exports.retry_at = None;
         while !table.flows.is_empty() {
             if shutdown.elapsed() >= Duration::from_secs(2) {
                 tracing::warn!(
@@ -1127,6 +1385,14 @@ pub(crate) fn prepare(
                 tracing::warn!(%error, remaining_flows = table.flows.len() + batch.len(), "NetFlow final export failed; remaining records were not exported");
                 return Err(error);
             }
+        }
+        exports.retry_at = None;
+        export(&[], &mut exports)?;
+        if !exports.backlog.is_empty() {
+            tracing::warn!(
+                remaining_records = exports.backlog.len(),
+                "NetFlow final export could not deliver retained records; they were not exported"
+            );
         }
         Ok(())
     }))
@@ -1235,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn templates_refresh_independently_at_600_seconds_or_20_data_messages() {
+    fn templates_refresh_independently_at_60_seconds_or_20_data_messages() {
         use std::time::{Duration, Instant};
         let now = Instant::now();
         let mut session = ExportSession::new(TestSender::new(132), 10, 1).unwrap();
@@ -1249,9 +1515,9 @@ mod tests {
             (2, 0, 0)
         );
         assert_eq!(session.counters.bytes, 264);
-        session.maintain_at(now + Duration::from_secs(599)).unwrap();
+        session.maintain_at(now + Duration::from_secs(59)).unwrap();
         assert_eq!(session.counters.packets, 2);
-        session.maintain_at(now + Duration::from_secs(600)).unwrap();
+        session.maintain_at(now + Duration::from_secs(60)).unwrap();
         assert_eq!(session.counters.packets, 3);
         // Use a separate clock/session so subsequent real-time exports do not precede a test refresh.
         let mut session = ExportSession::new(TestSender::new(132), 10, 1).unwrap();
@@ -1564,35 +1830,130 @@ mod tests {
         let mut sender = TestSender::new(1200);
         sender.failures.insert(2, libc::ECONNREFUSED);
         let mut session = ExportSession::new(sender, 5, 1).unwrap();
-        assert!(session.export(&batch).is_err());
+        // A collector refusal is transient: the unsent records are kept and the worker survives.
+        session.export(&batch).unwrap();
         let mut status = serde_json::json!({});
         session.publish(&mut status);
-        assert_eq!(
-            status,
-            serde_json::json!({
-                "exported_flows":24,"exported_packets":"1","exported_bytes":"1176",
-                "exported_flow_packets":"72","exported_flow_bytes":"2880","export_errors":"1"
-            })
+        assert_eq!(status["exported_flows"], 24);
+        assert_eq!(status["exported_packets"], "1");
+        assert_eq!(status["exported_flow_packets"], "72");
+        assert_eq!(status["exported_flow_bytes"], "2880");
+        assert_eq!(status["export_errors"], "1");
+        assert_eq!(status["export_backlog_flows"], 7);
+        assert_eq!(status["export_dropped_flows"], "0");
+        assert!(
+            status["last_export_error"]
+                .as_str()
+                .unwrap()
+                .contains("Connection refused")
         );
-        session.export(&[]).unwrap();
-        assert_eq!(session.counters.errors, 1);
+        assert!(status["last_export_error_at"].is_string());
+        // Inside the retry window nothing is sent and new records are retained.
         session.export(&batch[..1]).unwrap();
+        assert_eq!((session.sender.attempts, session.backlog.len()), (2, 8));
+        assert_eq!(session.counters.errors, 1);
+        session.retry_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(session.retry_due(std::time::Instant::now()));
+        session.export(&[]).unwrap();
         let counters = &session.counters;
         assert_eq!(
             (counters.flows, counters.packets, counters.bytes),
-            (25, 2, 1248)
+            (32, 2, 1176 + 408)
         );
-        assert_eq!((counters.flow_packets, counters.flow_bytes), (75, 3000));
+        assert_eq!((counters.flow_packets, counters.flow_bytes), (96, 3840));
         assert_eq!(counters.errors, 1);
+        assert!(session.backlog.is_empty() && !session.failing);
         ExportCounters::default().publish(&mut status);
-        assert_eq!(
-            status,
-            serde_json::json!({
-                "exported_flows":0,"exported_packets":"0","exported_bytes":"0",
-                "exported_flow_packets":"0","exported_flow_bytes":"0","export_errors":"0"
-            })
+        assert_eq!(status["export_errors"], "0");
+        assert_eq!(counters.flows, 32);
+    }
+
+    #[test]
+    fn transient_failures_keep_records_resend_templates_and_bound_the_backlog() {
+        for code in [
+            libc::ECONNREFUSED,
+            libc::EAGAIN,
+            libc::ENOBUFS,
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::EPERM,
+        ] {
+            let mut sender = TestSender::new(1200);
+            // Attempts 1 and 2 are the initial template copies; attempt 3 is the first data message.
+            sender.failures.insert(3, code);
+            let mut session = ExportSession::new(sender, 10, 1).unwrap();
+            session.export(&test_batch(5)).unwrap();
+            assert_eq!(
+                (
+                    session.backlog.len(),
+                    session.counters.errors,
+                    session.sequence
+                ),
+                (5, 1, 0),
+                "{code}"
+            );
+            assert!(session.template_refreshed.is_none());
+            session.retry_at = None;
+            session.export(&[]).unwrap();
+            // Templates are sent again before the retried data: two copies, then one data message.
+            let kinds: Vec<_> = session
+                .sender
+                .packets
+                .iter()
+                .map(|packet| u16::from_be_bytes([packet[16], packet[17]]))
+                .collect();
+            assert_eq!(kinds, [2, 2, 2, 2, 256], "{code}");
+            assert_eq!((session.sequence, session.counters.flows), (5, 5));
+            assert!(session.backlog.is_empty());
+        }
+        let mut sender = TestSender::new(1200);
+        sender.failures.insert(1, libc::ENETUNREACH);
+        let mut session = ExportSession::new(sender, 5, 1).unwrap();
+        session.backlog_limit = 10;
+        session.export(&test_batch(25)).unwrap();
+        assert_eq!((session.backlog.len(), session.dropped_flows), (10, 15));
+        // The oldest records were discarded; the newest remain.
+        assert_eq!(session.backlog[0].0, flow_test_key(16));
+        let mut status = serde_json::json!({});
+        session.publish(&mut status);
+        assert_eq!(status["export_dropped_flows"], "15");
+        assert_eq!(status["export_backlog_flows"], 10);
+    }
+
+    #[test]
+    fn non_transient_send_errors_remain_fatal_and_deadline_defers_without_error() {
+        let mut sender = TestSender::new(1200);
+        sender.failures.insert(1, libc::EINVAL);
+        let mut session = ExportSession::new(sender, 5, 1).unwrap();
+        assert!(session.export(&test_batch(3)).is_err());
+        assert_eq!((session.counters.errors, session.backlog.len()), (1, 0));
+        let mut session = ExportSession::new(TestSender::new(1200), 5, 1).unwrap();
+        let begin = std::time::Instant::now() - std::time::Duration::from_secs(3);
+        let mut sent = 0;
+        let records = test_batch(3);
+        let error = session
+            .send_records(&records, &mut sent, begin)
+            .unwrap_err();
+        assert!(
+            error
+                .root_cause()
+                .downcast_ref::<ExportDeadline>()
+                .is_some()
         );
-        assert_eq!(counters.flows, 25);
+        assert!(!transient_send_error(&error));
+        assert_eq!(
+            (sent, session.sender.attempts, session.counters.errors),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn only_ethernet_framed_devices_can_be_captured() {
+        assert!(ethernet_framing(1) && ethernet_framing(772));
+        // ARPHRD_NONE (WireGuard), tunnels, PPP and IEEE 802.11 radiotap are not Ethernet frames.
+        for hardware_type in [65534, 768, 512, 801, 0] {
+            assert!(!ethernet_framing(hardware_type), "{hardware_type}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2078,9 +2439,45 @@ mod tests {
         assert_eq!(&p[..4], &[0, 5, 0, 1]);
         assert_eq!(&p[24..28], &[192, 0, 2, 1]);
         assert_eq!(p[62], 17);
+        // A first fragment (offset 0, MF) still carries the ports; later fragments do not.
         frame[20] = 0x20;
+        let (first, size, _) = parse(&frame).unwrap().unwrap();
+        assert_eq!((first.sport, first.dport, size), (53, 80, 28));
+        frame[21] = 1;
         assert!(parse(&frame).unwrap().is_none());
         assert!(parse(&frame[..15]).is_err());
+    }
+    #[test]
+    fn first_fragment_ignores_udp_length_and_tcp_options_need_not_be_captured() {
+        let mut frame = vec![0; 42];
+        frame[12..14].copy_from_slice(&[8, 0]);
+        frame[14] = 0x45;
+        frame[16..18].copy_from_slice(&1500u16.to_be_bytes());
+        frame[20] = 0x20;
+        frame[23] = 17;
+        frame[34..38].copy_from_slice(&[0x10, 0x00, 0x00, 0x35]);
+        frame[38..40].copy_from_slice(&4000u16.to_be_bytes());
+        let (key, bytes, _) = parse(&frame).unwrap().unwrap();
+        assert_eq!((key.sport, key.dport, bytes), (4096, 53, 1500));
+        // Without MF the same declared UDP length is invalid.
+        frame[20] = 0;
+        assert!(parse(&frame).is_err());
+        // A SYN with 40-byte TCP header is accepted when only the first 48 bytes are captured.
+        let mut syn = vec![0; 48];
+        syn[12..14].copy_from_slice(&[8, 0]);
+        syn[14] = 0x45;
+        syn[16..18].copy_from_slice(&60u16.to_be_bytes());
+        syn[23] = 6;
+        syn[34..38].copy_from_slice(&[0xc0, 0x00, 0x01, 0xbb]);
+        syn[46] = 10 << 4;
+        syn[47] = 0x02;
+        let (key, bytes, flags) = parse(&syn).unwrap().unwrap();
+        assert_eq!((key.sport, key.dport, bytes, flags), (49152, 443, 60, 2));
+        // The declared TCP header must still fit the IP length.
+        syn[16..18].copy_from_slice(&50u16.to_be_bytes());
+        assert!(parse(&syn).is_err());
+        // The flags byte itself must be captured.
+        assert!(parse(&syn[..47]).is_err());
     }
     #[test]
     fn malformed_capture_never_panics_or_exports_wrong_family() {
@@ -2178,10 +2575,23 @@ mod tests {
         }
     }
     #[test]
-    fn ipv6_fragment_and_malformed_extension_are_explicitly_excluded() {
+    fn ipv6_non_first_fragments_are_excluded_first_fragments_and_bad_extensions_are_handled() {
+        // Fragment header (8 bytes) between the IPv6 header and the UDP header.
         let mut frame = ipv6_udp();
+        frame.splice(54..54, [17, 0, 0, 0, 0, 0, 0, 1]);
+        frame[18..20].copy_from_slice(&16u16.to_be_bytes());
         frame[20] = 44;
+        let (key, size, _) = parse(&frame).unwrap().unwrap();
+        assert_eq!(
+            (key.sport, key.dport, key.proto, size),
+            (0x1234, 0x2345, 17, 56)
+        );
+        // A nonzero fragment offset has no transport header and is excluded.
+        frame[56..58].copy_from_slice(&(185u16 << 3).to_be_bytes());
         assert!(parse(&frame).unwrap().is_none());
+        // A truncated fragment header is malformed rather than guessed.
+        assert!(parse(&frame[..60]).is_err());
+        let mut frame = ipv6_udp();
         frame[20] = 0;
         frame[55] = 200;
         assert!(parse(&frame).is_err());
