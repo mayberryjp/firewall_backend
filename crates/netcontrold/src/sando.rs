@@ -160,18 +160,41 @@ fn project(bytes: &[u8]) -> Result<(Vec<Host>, usize)> {
     Ok((hosts, skipped))
 }
 
-async fn fetch(client: &reqwest::Client, source: &str) -> Result<(Vec<Host>, usize)> {
-    let response = client
-        .get(format!("{}/api/localhosts", source.trim_end_matches('/')))
+#[derive(Debug)]
+enum HostFetch {
+    Unchanged,
+    List {
+        etag: String,
+        hosts: Vec<Host>,
+        skipped: usize,
+    },
+}
+
+async fn fetch(client: &reqwest::Client, source: &str, etag: Option<&str>) -> Result<HostFetch> {
+    let mut request = client.get(format!("{}/api/localhosts", source.trim_end_matches('/')));
+    if let Some(etag) = etag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let response = request
         .send()
         .await
         .map_err(|error| crate::logs::http_error("Sando request failed", error))?;
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        validate_not_modified(&response, etag)?;
+        return Ok(HostFetch::Unchanged);
+    }
     ensure!(
-        response.status().is_success(),
+        response.status() == reqwest::StatusCode::OK,
         "Sando returned HTTP {}",
         response.status()
     );
-    project(&response_bytes(response).await?)
+    let etag = response_etag(&response, "hosts", "host")?;
+    let (hosts, skipped) = project(&response_bytes(response).await?)?;
+    Ok(HostFetch::List {
+        etag,
+        hosts,
+        skipped,
+    })
 }
 
 async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
@@ -202,6 +225,41 @@ enum PolicyFetch {
     List { etag: String, entries: Vec<Value> },
 }
 
+fn validate_not_modified(response: &reqwest::Response, etag: Option<&str>) -> Result<()> {
+    ensure!(
+        etag.is_some(),
+        "Sando returned 304 without a conditional request"
+    );
+    if let Some(returned) = response.headers().get(reqwest::header::ETAG) {
+        ensure!(
+            Some(returned.to_str()?) == etag,
+            "Sando returned a mismatched 304 ETag"
+        );
+    }
+    Ok(())
+}
+
+fn response_etag(response: &reqwest::Response, resource: &str, singular: &str) -> Result<String> {
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .with_context(|| format!("Sando {resource} require an ETag"))?
+        .to_str()?
+        .to_owned();
+    let tag = etag.strip_prefix("W/").unwrap_or(&etag);
+    ensure!(
+        etag.len() <= 512
+            && tag.starts_with('"')
+            && tag.ends_with('"')
+            && tag.len() >= 2
+            && tag.as_bytes()[1..tag.len() - 1]
+                .iter()
+                .all(|byte| *byte == 0x21 || (0x23..=0x7e).contains(byte)),
+        "invalid Sando {singular} ETag"
+    );
+    Ok(etag)
+}
+
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -227,16 +285,7 @@ async fn fetch_policies(
         .await
         .map_err(|error| crate::logs::http_error("Sando policy request failed", error))?;
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-        ensure!(
-            etag.is_some(),
-            "Sando returned 304 without a conditional request"
-        );
-        if let Some(returned) = response.headers().get(reqwest::header::ETAG) {
-            ensure!(
-                Some(returned.to_str()?) == etag,
-                "Sando returned a mismatched 304 ETag"
-            );
-        }
+        validate_not_modified(&response, etag)?;
         return Ok(PolicyFetch::Unchanged);
     }
     ensure!(
@@ -244,23 +293,7 @@ async fn fetch_policies(
         "Sando policies returned HTTP {}",
         response.status()
     );
-    let etag = response
-        .headers()
-        .get(reqwest::header::ETAG)
-        .context("Sando policies require an ETag")?
-        .to_str()?
-        .to_owned();
-    let tag = etag.strip_prefix("W/").unwrap_or(&etag);
-    ensure!(
-        etag.len() <= 512
-            && tag.starts_with('"')
-            && tag.ends_with('"')
-            && tag.len() >= 2
-            && tag.as_bytes()[1..tag.len() - 1]
-                .iter()
-                .all(|byte| *byte == 0x21 || (0x23..=0x7e).contains(byte)),
-        "invalid Sando policy ETag"
-    );
+    let etag = response_etag(&response, "policies", "policy")?;
     let entries: Vec<Value> = serde_json::from_slice(&response_bytes(response).await?)
         .context("invalid Sando policy list")?;
     ensure!(entries.len() <= 4096, "Sando exceeds 4096 policy entries");
@@ -301,6 +334,7 @@ fn policy_source(config: &netcontrol_core::Config) -> PolicySource {
 #[derive(Default)]
 struct State {
     snapshot: Snapshot,
+    etag: Option<String>,
     syncing: bool,
     next_sync_at: Option<DateTime<Utc>>,
     added_hosts: u32,
@@ -540,14 +574,14 @@ impl Manager {
         Ok((config.api_url.clone(), config.sync_enabled))
     }
 
-    fn finish(&self, source: &str, result: Result<(Vec<Host>, usize)>) -> Result<()> {
+    fn finish(&self, source: &str, result: Result<HostFetch>) -> Result<()> {
         self.finish_hosts(source, result, None)
     }
 
     fn finish_hosts(
         &self,
         source: &str,
-        result: Result<(Vec<Host>, usize)>,
+        result: Result<HostFetch>,
         forced: Option<(&str, netcontrol_core::Version)>,
     ) -> Result<()> {
         let mut engine = self
@@ -573,9 +607,24 @@ impl Manager {
                 source_url: source.into(),
                 ..Default::default()
             };
+            state.etag = None;
         }
         let mut next = state.snapshot.clone();
-        let applied = result.and_then(|(hosts, skipped)| {
+        let applied = result.and_then(|fetched| {
+            let (hosts, skipped, etag) = match fetched {
+                HostFetch::List {
+                    etag,
+                    hosts,
+                    skipped,
+                } => (hosts, skipped, Some(etag)),
+                HostFetch::Unchanged => {
+                    ensure!(
+                        state.etag.is_some() && next.last_success_at.is_some(),
+                        "Sando returned 304 without a successful host snapshot"
+                    );
+                    (next.hosts.clone(), next.skipped_hosts, state.etag.clone())
+                }
+            };
             let imports: Vec<_> = hosts
                 .iter()
                 .map(|host| netcontrol_core::SandoHost {
@@ -588,12 +637,13 @@ impl Manager {
             } else {
                 engine.sync_sando_hosts(source, &imports)?
             };
-            Ok((hosts, skipped, outcome))
+            Ok((hosts, skipped, etag, outcome))
         });
         let now = Utc::now();
         next.last_attempt_at = Some(now);
+        let mut accepted_etag = None;
         match applied {
-            Ok((hosts, skipped, outcome)) => {
+            Ok((hosts, skipped, etag, outcome)) => {
                 state.added_hosts = outcome.added_count;
                 state.removed_hosts = outcome.removed_count;
                 state.skipped_firewall_hosts = outcome.skipped_count;
@@ -611,6 +661,7 @@ impl Manager {
                 next.skipped_hosts = skipped;
                 next.last_success_at = Some(now);
                 next.error = None;
+                accepted_etag = etag;
             }
             Err(error) => {
                 tracing::warn!(%error, "Sando sync failed");
@@ -631,6 +682,9 @@ impl Manager {
                     tracing::info!(component = "sando", "Sando host sync recovered");
                 }
                 state.snapshot = next;
+                if accepted_etag.is_some() {
+                    state.etag = accepted_etag;
+                }
             }
             Err(error) => {
                 tracing::error!(%error, "could not persist Sando sync");
@@ -649,9 +703,9 @@ impl Manager {
         let client = http_client()?;
         let hosts = self.worker(stop.clone(), {
             let client = client.clone();
-            move |source| {
+            move |source, etag: Option<String>| {
                 let client = client.clone();
-                async move { fetch(&client, &source).await }
+                async move { fetch(&client, &source, etag.as_deref()).await }
             }
         });
         let result = tokio::try_join!(hosts, self.policy_worker(stop, client)).map(|_| ());
@@ -813,7 +867,7 @@ impl Manager {
                 }
                 state.syncing = true;
             }
-            let result = fetch(&client, &source.0).await;
+            let result = fetch(&client, &source.0, None).await;
             self.finish_hosts(&source.0, result, Some((actor, revision)))?;
         }
         let status = self.status()?;
@@ -915,8 +969,8 @@ impl Manager {
         mut acquire: F,
     ) -> Result<()>
     where
-        F: FnMut(String) -> Fut,
-        Fut: std::future::Future<Output = Result<(Vec<Host>, usize)>>,
+        F: FnMut(String, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<HostFetch>>,
     {
         let mut changes = self
             .engine
@@ -940,6 +994,7 @@ impl Manager {
                     .map_err(|_| anyhow::anyhow!("Sando status unavailable"))?;
                 state.syncing = false;
                 state.next_sync_at = None;
+                state.etag = None;
                 if state.snapshot.source_url != source.0 {
                     state.snapshot = Snapshot {
                         source_url: source.0.clone(),
@@ -963,7 +1018,7 @@ impl Manager {
                     .map_err(|_| anyhow::anyhow!("Sando status unavailable"))?;
                 state.syncing = true;
                 state.next_sync_at = None;
-                let acquisition = acquire(source.0);
+                let acquisition = acquire(source.0, state.etag.clone());
                 request = Some(Box::pin(async move { (slot, acquisition.await) }));
             }
             let deadline = (source.1 && request.is_none()).then_some(due);
@@ -1353,6 +1408,15 @@ mod tests {
         .unwrap()
     }
 
+    fn host_fetch(bytes: &[u8]) -> Result<HostFetch> {
+        let (hosts, skipped) = project(bytes)?;
+        Ok(HostFetch::List {
+            etag: "\"test\"".into(),
+            hosts,
+            skipped,
+        })
+    }
+
     fn fixture() -> (tempfile::TempDir, Arc<Manager>) {
         let directory = tempfile::tempdir().unwrap();
         let engine = Arc::new(Mutex::new(
@@ -1367,16 +1431,228 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_etags_reconcile_cached_inventory_and_retry_failed_updates() {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+
+        let upstream = Arc::new(Mutex::new((
+            "\"one\"".to_string(),
+            inventory(),
+            Vec::<Option<String>>::new(),
+        )));
+        let app = Router::new().route(
+            "/api/localhosts",
+            get({
+                let upstream = upstream.clone();
+                move |headers: HeaderMap| {
+                    let upstream = upstream.clone();
+                    async move {
+                        let mut upstream = upstream.lock().unwrap();
+                        let requested = headers
+                            .get("if-none-match")
+                            .map(|value| value.to_str().unwrap().to_owned());
+                        upstream.2.push(requested.clone());
+                        if requested.as_deref() == Some(upstream.0.as_str()) {
+                            (
+                                StatusCode::NOT_MODIFIED,
+                                [("etag", upstream.0.clone())],
+                                Vec::new(),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [("etag", upstream.0.clone())],
+                                upstream.1.clone(),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = http_client().unwrap();
+        let (directory, manager) = fixture();
+        configure(&manager, &source, true);
+
+        manager
+            .finish(&source, fetch(&client, &source, None).await)
+            .unwrap();
+        assert_eq!(
+            manager.state.lock().unwrap().etag.as_deref(),
+            Some("\"one\"")
+        );
+        let success = manager.status().unwrap();
+        let revision = manager.engine.lock().unwrap().committed_revision();
+        manager
+            .finish(&source, fetch(&client, &source, Some("\"one\"")).await)
+            .unwrap();
+        assert_eq!(manager.status().unwrap()["hosts"], success["hosts"]);
+        assert_eq!(manager.status().unwrap()["added_hosts"], 0);
+        assert_eq!(
+            manager.engine.lock().unwrap().committed_revision(),
+            revision
+        );
+
+        let pending = stage(&manager, &source, true);
+        {
+            let mut upstream = upstream.lock().unwrap();
+            upstream.0 = "\"two\"".into();
+            upstream.1 = br#"[{"ip_address":"192.0.2.20"}]"#.to_vec();
+        }
+        manager
+            .finish(&source, fetch(&client, &source, Some("\"one\"")).await)
+            .unwrap();
+        assert_eq!(manager.status().unwrap()["state"], "error");
+        assert_eq!(
+            manager.state.lock().unwrap().etag.as_deref(),
+            Some("\"one\"")
+        );
+        assert_eq!(manager.status().unwrap()["hosts"], success["hosts"]);
+        complete(&manager, &pending, "rollback");
+        manager
+            .finish(&source, fetch(&client, &source, Some("\"one\"")).await)
+            .unwrap();
+        assert_eq!(manager.status().unwrap()["state"], "succeeded");
+        assert_eq!(
+            manager.state.lock().unwrap().etag.as_deref(),
+            Some("\"two\"")
+        );
+        assert_eq!(manager.status().unwrap()["removed_hosts"], 1);
+        assert_eq!(manager.status().unwrap()["added_hosts"], 1);
+
+        let id = {
+            let mut engine = manager.engine.lock().unwrap();
+            let mut config = engine.saved_configuration().clone();
+            config.firewall.policies.as_mut().unwrap().hosts.clear();
+            let revision = engine.committed_revision();
+            let permissions: Vec<_> = netcontrol_core::PERMISSIONS
+                .iter()
+                .map(|p| p.to_string())
+                .collect();
+            let reply = engine.request(
+                "POST",
+                "/api/v1/transactions",
+                "",
+                "test",
+                &permissions,
+                &serde_json::to_vec(
+                    &json!({"base_revision":revision,"confirm_timeout_seconds":30,"config":config}),
+                )
+                .unwrap(),
+            );
+            assert_eq!(reply.status, 202, "{}", reply.body);
+            reply.body["id"].as_str().unwrap().to_owned()
+        };
+        complete(&manager, &id, "confirm");
+        manager
+            .finish(&source, fetch(&client, &source, Some("\"two\"")).await)
+            .unwrap();
+        assert_eq!(manager.status().unwrap()["added_hosts"], 1);
+
+        {
+            let mut upstream = upstream.lock().unwrap();
+            upstream.0 = "\"empty\"".into();
+            upstream.1 = b"[]".to_vec();
+        }
+        manager
+            .finish(&source, fetch(&client, &source, Some("\"two\"")).await)
+            .unwrap();
+        assert_eq!(manager.status().unwrap()["state"], "error");
+        assert_eq!(
+            manager.state.lock().unwrap().etag.as_deref(),
+            Some("\"two\"")
+        );
+        let reopened =
+            Manager::open(&directory.path().join("sando.json"), manager.engine.clone()).unwrap();
+        assert!(reopened.state.lock().unwrap().etag.is_none());
+        assert_eq!(
+            upstream.lock().unwrap().2,
+            [
+                None,
+                Some("\"one\"".into()),
+                Some("\"one\"".into()),
+                Some("\"one\"".into()),
+                Some("\"two\"".into()),
+                Some("\"two\"".into())
+            ]
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn host_etag_rejects_bad_validators_and_unexpected_304() {
+        use axum::{Router, http::StatusCode, routing::get};
+        let app = Router::new()
+            .route("/missing/api/localhosts", get(|| async { inventory() }))
+            .route(
+                "/invalid/api/localhosts",
+                get(|| async { ([("etag", "unquoted")], inventory()) }),
+            )
+            .route(
+                "/unsolicited/api/localhosts",
+                get(|| async { StatusCode::NOT_MODIFIED }),
+            )
+            .route(
+                "/mismatch/api/localhosts",
+                get(|| async { (StatusCode::NOT_MODIFIED, [("etag", "\"other\"")]) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = http_client().unwrap();
+        for path in ["missing", "invalid", "unsolicited"] {
+            assert!(
+                fetch(&client, &format!("http://{address}/{path}"), None)
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+        assert!(
+            fetch(
+                &client,
+                &format!("http://{address}/mismatch"),
+                Some("\"one\"")
+            )
+            .await
+            .is_err()
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn force_sync_preserves_enabled_automatic_schedule() {
-        use axum::{Router, routing::get};
+        use axum::{Router, http::HeaderMap, routing::get};
         let calls = Arc::new(AtomicUsize::new(0));
+        let conditional_calls = Arc::new(AtomicUsize::new(0));
         let upstream = Router::new().route(
             "/api/localhosts",
             get({
                 let calls = calls.clone();
-                move || {
+                let conditional_calls = conditional_calls.clone();
+                move |headers: HeaderMap| {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    async { String::from_utf8(inventory()).unwrap() }
+                    let conditional_calls = conditional_calls.clone();
+                    async move {
+                        if let Some(etag) = headers.get("if-none-match") {
+                            assert_eq!(etag, "\"hosts\"");
+                            conditional_calls.fetch_add(1, Ordering::SeqCst);
+                            (
+                                axum::http::StatusCode::NOT_MODIFIED,
+                                [("etag", "\"hosts\"")],
+                                String::new(),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                [("etag", "\"hosts\"")],
+                                String::from_utf8(inventory()).unwrap(),
+                            )
+                        }
+                    }
                 }
             }),
         );
@@ -1401,6 +1677,7 @@ mod tests {
         assert_eq!(result["enabled"], true);
         assert_eq!(result["next_sync_at"], scheduled);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(conditional_calls.load(Ordering::SeqCst), 0);
         tokio::time::pause();
         tokio::time::advance(SYNC_INTERVAL - Duration::from_secs(1)).await;
         settle().await;
@@ -1414,6 +1691,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(conditional_calls.load(Ordering::SeqCst), 1);
         stop.send(true).unwrap();
         worker.await.unwrap().unwrap();
         server.abort();
@@ -1436,7 +1714,10 @@ mod tests {
                     async move {
                         started.notify_one();
                         release.notified().await;
-                        String::from_utf8(inventory()).unwrap()
+                        (
+                            [("etag", "\"hosts\"")],
+                            String::from_utf8(inventory()).unwrap(),
+                        )
                     }
                 }
             }),
@@ -1671,9 +1952,9 @@ mod tests {
         let task_manager = manager.clone();
         let worker = tokio::spawn(async move {
             task_manager
-                .worker(receiver, move |_| {
+                .worker(receiver, move |_, _| {
                     attempts.fetch_add(1, Ordering::SeqCst);
-                    std::future::ready(project(&inventory()))
+                    std::future::ready(host_fetch(&inventory()))
                 })
                 .await
         });
@@ -1742,7 +2023,7 @@ mod tests {
         let (_directory, manager) = fixture();
         configure(&manager, "http://sando.example.test", true);
         manager
-            .finish("http://sando.example.test", project(&inventory()))
+            .finish("http://sando.example.test", host_fetch(&inventory()))
             .unwrap();
         let success = manager.status().unwrap();
         manager
@@ -1766,7 +2047,7 @@ mod tests {
         assert_eq!(reopened.status().unwrap()["state"], "error");
         configure(&manager, "http://other.example.test", true);
         manager
-            .finish("http://sando.example.test", project(&inventory()))
+            .finish("http://sando.example.test", host_fetch(&inventory()))
             .unwrap();
         let changed = manager.status().unwrap();
         assert!(changed["hosts"].as_array().unwrap().is_empty());
@@ -1774,7 +2055,7 @@ mod tests {
         assert!(changed["last_success_at"].is_null());
         configure(&manager, "http://other.example.test", false);
         manager
-            .finish("http://other.example.test", project(&inventory()))
+            .finish("http://other.example.test", host_fetch(&inventory()))
             .unwrap();
         assert!(
             manager.status().unwrap()["hosts"]
@@ -1790,10 +2071,10 @@ mod tests {
         let source = "http://sando.example.test";
         configure(&manager, source, true);
         let inventory = br#"[{"ip_address":"192.0.2.10"},{"ip_address":"192.0.2.20"}]"#;
-        manager.finish(source, project(inventory)).unwrap();
+        manager.finish(source, host_fetch(inventory)).unwrap();
         let before = manager.engine.lock().unwrap().saved_configuration().clone();
         let status = manager.status().unwrap();
-        manager.finish(source, project(b"[]")).unwrap();
+        manager.finish(source, host_fetch(b"[]")).unwrap();
         let error = manager.status().unwrap();
         assert_eq!(error["state"], "error");
         assert!(error["error"].as_str().unwrap().contains("empty"));
@@ -1805,7 +2086,7 @@ mod tests {
         );
         let revision = manager.engine.lock().unwrap().committed_revision();
         manager
-            .finish(source, project(br#"[{"ip_address":"192.0.2.20"}]"#))
+            .finish(source, host_fetch(br#"[{"ip_address":"192.0.2.20"}]"#))
             .unwrap();
         let status = manager.status().unwrap();
         assert_eq!(status["state"], "succeeded");
@@ -1843,7 +2124,7 @@ mod tests {
         let before = manager.engine.lock().unwrap().saved_configuration().clone();
         let revision = manager.engine.lock().unwrap().committed_revision();
         let pending = stage(&manager, source, true);
-        manager.finish(source, project(&inventory())).unwrap();
+        manager.finish(source, host_fetch(&inventory())).unwrap();
         assert_eq!(manager.status().unwrap()["state"], "error");
         assert!(
             manager.status().unwrap()["error"]
@@ -1866,7 +2147,7 @@ mod tests {
             revision
         );
         complete(&manager, &pending, "rollback");
-        manager.finish(source, project(&inventory())).unwrap();
+        manager.finish(source, host_fetch(&inventory())).unwrap();
         assert_eq!(manager.status().unwrap()["state"], "succeeded");
         assert_eq!(manager.status().unwrap()["added_hosts"], 1);
         assert_eq!(
@@ -1879,7 +2160,10 @@ mod tests {
     async fn automatic_inventory_additions_trigger_policy_sync_without_browser_imports() {
         use axum::{Router, routing::get};
         let app = Router::new()
-            .route("/api/localhosts", get(|| async { inventory() }))
+            .route(
+                "/api/localhosts",
+                get(|| async { ([("etag", "\"hosts\"")], inventory()) }),
+            )
             .route(
                 "/api/ignorelist",
                 get(|| async {
@@ -1988,7 +2272,7 @@ mod tests {
         let task_manager = manager.clone();
         let worker = tokio::spawn(async move {
             task_manager
-                .worker(receiver, move |_| {
+                .worker(receiver, move |_, _| {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     std::future::pending()
                 })
@@ -2030,14 +2314,14 @@ mod tests {
         let ready = returned.clone();
         let mut worker = tokio::spawn(async move {
             task_manager
-                .worker(receiver, move |_| {
+                .worker(receiver, move |_, _| {
                     let started = started.clone();
                     let gate = gate.clone();
                     let ready = ready.clone();
                     async move {
                         started.notify_one();
                         gate.notified().await;
-                        let result = project(&inventory());
+                        let result = host_fetch(&inventory());
                         ready.notify_one();
                         result
                     }
@@ -2094,13 +2378,14 @@ mod tests {
         configure(&manager, "http://sando.example.test", true);
         std::fs::create_dir(&manager.path).unwrap();
         manager
-            .finish("http://sando.example.test", project(&inventory()))
+            .finish("http://sando.example.test", host_fetch(&inventory()))
             .unwrap();
         let status = manager.status().unwrap();
         assert_eq!(status["state"], "error");
         assert!(status["error"].as_str().unwrap().contains("persist"));
         assert!(status["hosts"].as_array().unwrap().is_empty());
         assert!(status["last_success_at"].is_null());
+        assert!(manager.state.lock().unwrap().etag.is_none());
         std::fs::remove_dir(&manager.path).unwrap();
         write_private(&manager.path, b"{corrupt").unwrap();
         assert!(Manager::open(&manager.path, manager.engine.clone()).is_err());
@@ -2110,7 +2395,10 @@ mod tests {
     async fn http_sync_preserves_proxy_prefix_and_rejects_redirects_errors_and_large_bodies() {
         use axum::{Router, routing::get};
         let app = Router::new()
-            .route("/prefix/api/localhosts", get(|| async { inventory() }))
+            .route(
+                "/prefix/api/localhosts",
+                get(|| async { ([("etag", "\"hosts\"")], inventory()) }),
+            )
             .route(
                 "/redirect/api/localhosts",
                 get(|| async { axum::response::Redirect::temporary("/prefix/api/localhosts") }),
@@ -2121,14 +2409,14 @@ mod tests {
             )
             .route(
                 "/large/api/localhosts",
-                get(|| async { vec![b' '; RESPONSE_LIMIT + 1] }),
+                get(|| async { ([("etag", "\"large\"")], vec![b' '; RESPONSE_LIMIT + 1]) }),
             )
             .route(
                 "/limit/api/localhosts",
                 get(|| async {
                     let mut bytes = inventory();
                     bytes.resize(RESPONSE_LIMIT, b' ');
-                    bytes
+                    ([("etag", "\"limit\"")], bytes)
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2139,18 +2427,21 @@ mod tests {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let (hosts, _) = fetch(&client, &format!("http://{address}/prefix/"))
+        let fetched = fetch(&client, &format!("http://{address}/prefix/"), None)
             .await
             .unwrap();
+        let HostFetch::List { hosts, .. } = fetched else {
+            panic!("expected host list");
+        };
         assert_eq!(hosts[0].host_name.as_deref(), Some("camera.test"));
         assert!(
-            fetch(&client, &format!("http://{address}/limit"))
+            fetch(&client, &format!("http://{address}/limit"), None)
                 .await
                 .is_ok()
         );
         for path in ["redirect", "error", "large"] {
             assert!(
-                fetch(&client, &format!("http://{address}/{path}"))
+                fetch(&client, &format!("http://{address}/{path}"), None)
                     .await
                     .is_err(),
                 "{path}"
@@ -2165,32 +2456,31 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server =
-            tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    let mut byte = [0];
-                    socket.read_exact(&mut byte).await.unwrap();
-                    request.push(byte[0]);
-                    assert!(request.len() <= 4096);
-                }
-                socket.write_all(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+                assert!(request.len() <= 4096);
+            }
+            socket.write_all(
+                b"HTTP/1.1 200 OK\r\nETag: \"chunked\"\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             ).await.unwrap();
-                let chunk = vec![b' '; 65536];
-                for _ in 0..=(RESPONSE_LIMIT / chunk.len()) {
-                    if socket.write_all(b"10000\r\n").await.is_err()
-                        || socket.write_all(&chunk).await.is_err()
-                        || socket.write_all(b"\r\n").await.is_err()
-                    {
-                        return;
-                    }
+            let chunk = vec![b' '; 65536];
+            for _ in 0..=(RESPONSE_LIMIT / chunk.len()) {
+                if socket.write_all(b"10000\r\n").await.is_err()
+                    || socket.write_all(&chunk).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    return;
                 }
-                let _ = socket.write_all(b"0\r\n\r\n").await;
-            });
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let error = fetch(&client, &format!("http://{address}"))
+        let error = fetch(&client, &format!("http://{address}"), None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("exceeds"), "{error:#}");

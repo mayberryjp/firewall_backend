@@ -5281,8 +5281,8 @@ Each request retrieves once on the daemon with the existing limits/timeouts,
 then uses the same host reconciliation or policy mapping and durable
 submit/verify/immediate-confirm/rollback as its automatic worker. Host sync can
 add and delete same-source imported hosts and their rules under the existing
-authoritative inventory rules. Policy sync fetches an unconditional complete
-list, never `If-None-Match`, so unchanged ETags cannot suppress reapplication.
+authoritative inventory rules. Both force actions fetch an unconditional
+complete list, never `If-None-Match`, so unchanged ETags cannot suppress reapplication.
 Effective changes create one revision; unchanged checks create none.
 Configuration changes during retrieval invalidate the request without applying
 its fetched result. Manual and automatic acquisition share an exclusion slot;
@@ -5546,7 +5546,7 @@ request within one second; obsolete results are discarded even before that poll.
 Shutdown cancels in-flight acquisition; an already-running durable apply/
 confirmation/rollback completes before worker shutdown. Work runs on a blocking
 task, not the async HTTP runtime. No browser, cron or external process
-is needed. No independent manual-sync endpoint is added.
+is needed. Manual force sync is described above.
 
 The daemon makes an unauthenticated `GET <api_url>/api/localhosts`, preserving
 reverse-proxy path prefixes. It never calls Sando's mutating
@@ -5555,8 +5555,21 @@ are fetched. The daemon must reach Sando over the configured trusted network;
 frontend no longer needs direct Sando access or browser CORS/mixed-content setup.
 HTTP and HTTPS are supported, TLS certificates are verified, redirects and
 environment proxies are disabled, connect timeout is 5 seconds and request
-timeout is 30 seconds. Non-2xx, timeout, invalid JSON/types/metadata, duplicate
+timeout is 30 seconds. Statuses other than `200` or a valid conditional `304`,
+timeout, invalid JSON/types/metadata, duplicate
 IP addresses and size/count violations are explicit sync errors, not empty success.
+An initial `200` must include a valid opaque `ETag` of at most 512 ASCII bytes.
+After successful reconciliation and cache persistence, automatic polls send it
+as `If-None-Match`. On `304`, reconcile the last successful cached inventory
+against the current firewall configuration without downloading the list; this
+can restore a manually removed imported host and create a revision. The success
+timestamp advances only after reconciliation and cache persistence succeed.
+Missing/invalid ETags on `200`, unsolicited or mismatched `304`, and failed
+reconciliation/persistence are errors; a failed update never advances the
+validator. Validators are in memory only, reset on source/enablement changes and
+restart, and are not exposed in the host status. Startup, enablement and manual
+force host sync fetch the full list unconditionally. Deploy a Sando endpoint
+that supports these ETag semantics before enabling host sync.
 Responses are bounded to 4 MiB including chunked bodies, inventory to 4096 rows,
 and the serialized private cache to 1 MiB. Cache writes are atomic, owner-only
 and durable at `<--state path>.sando`; corrupt/unsafe existing caches fail startup

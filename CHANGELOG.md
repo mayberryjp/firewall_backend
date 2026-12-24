@@ -68,6 +68,13 @@
 
 ### Changed
 
+- Use `ETag`/`If-None-Match` for automatic Sando host inventory polling.
+  `304` reuses the successful cached inventory but still reconciles current
+  firewall hosts; force host sync and startup fetch the full list. Host
+  validators advance only after successful reconciliation and cache persistence.
+  Breaking upstream requirement: `GET /api/localhosts` must provide a valid
+  ETag on `200`; next automatic calendar version. No frontend API shape change.
+
 - **Breaking validation and contract changes for flow exporters.** `snaplen` is
   now 128..65535 (64-127 return `422`); a managed WireGuard interface is rejected
   with `422` and any other non-Ethernet capture device fails worker start with an

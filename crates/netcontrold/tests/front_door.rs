@@ -1414,13 +1414,14 @@ async fn sando_force_sync_applies_disabled_workers_and_enforces_authority() {
     let upstream = Router::new()
         .route("/api/localhosts", get({
             let fail = fail_hosts.clone();
-            move || {
+            move |headers: HeaderMap| {
                 let fail = fail.clone();
                 async move {
+                    assert!(!headers.contains_key("if-none-match"));
                     if fail.load(std::sync::atomic::Ordering::SeqCst) {
-                        (StatusCode::SERVICE_UNAVAILABLE, "[]")
+                        (StatusCode::SERVICE_UNAVAILABLE, [("etag", "\"hosts\"")], "[]")
                     } else {
-                        (StatusCode::OK, r#"[{"ip_address":"192.0.2.10","dhcp_hostname":"Camera"}]"#)
+                        (StatusCode::OK, [("etag", "\"hosts\"")], r#"[{"ip_address":"192.0.2.10","dhcp_hostname":"Camera"}]"#)
                     }
                 }
             }

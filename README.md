@@ -668,6 +668,10 @@ daemon-side host metadata acquisition immediately on startup/enablement and
 hourly after each completed attempt, even with no browser open. The daemon pulls
 host names, icons, classification descriptions and threat scores from Sando's
 `GET /api/localhosts`; it never recalculates scores or imports ignore lists.
+The host endpoint must provide a valid ETag: subsequent automatic polls send
+`If-None-Match` and reuse the last successful inventory on `304`, still
+reconciling it against current firewall configuration. Validators are kept in
+memory only; startup and force host sync fetch the complete list.
 Read the durable, bounded metadata snapshot and last attempt/success/error using
 `GET /api/v1/sando` (`state.read`). Failed refreshes preserve the last successful
 snapshot; disabling cancels polling while retaining cached metadata. Host sync automatically adds new canonical unicast firewall hosts with stable
@@ -723,7 +727,7 @@ Both use the saved endpoint and require `state.read`, `sando.write`,
 `firewall.write` and `transactions.write`. They perform one-time server-side
 acquisition and durable immediate confirmation, even with automation disabled,
 without changing either sync flag or browser import reports. Policies fetch
-unconditionally, ignoring the cached ETag. Success returns `200` with the full
+unconditionally, as do hosts, ignoring cached ETags. Success returns `200` with the full
 Sando status and updated success timestamps. Failures preserve prior successes
 and report an error; concurrent syncs and busy configuration are rejected.
 The frontend retains both force buttons, but not browser imports or Test sync.
